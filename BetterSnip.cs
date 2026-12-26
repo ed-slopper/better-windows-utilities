@@ -1,0 +1,442 @@
+// BetterSnip: press a key, draw on your screen in red, press it again, paste it anywhere.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("BetterSnip")]
+[assembly: AssemblyProduct("BetterSnip")]
+[assembly: AssemblyVersion("1.0.0.0")]
+
+static class Program
+{
+    [STAThread]
+    static void Main()
+    {
+        bool first, isNew;
+        using (var mutex = new Mutex(true, "BetterSnip.Running", out first))
+        using (var snip = new EventWaitHandle(false, EventResetMode.AutoReset, "BetterSnip.Snip", out isNew))
+        {
+            // Opening the exe while it is already running just takes a snip.
+            if (!first) { snip.Set(); return; }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            using (var app = new App(snip)) Application.Run(app);
+        }
+    }
+}
+
+class App : ApplicationContext
+{
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    static readonly string KeyFile = Path.Combine(Application.StartupPath, "bettersnip-key.txt");
+
+    readonly Control ui = new Control();   // used to get from the hook back onto the message loop
+    readonly NotifyIcon tray = new NotifyIcon();
+    readonly ToolStripMenuItem snipItem, keyItem, startupItem;
+    readonly KeyboardHook hook;
+    readonly RegisteredWaitHandle waiter;
+    Keys key = Keys.PrintScreen;
+    Overlay overlay;
+    KeyPicker picker;
+
+    public App(EventWaitHandle snip)
+    {
+        ui.CreateControl();
+        IntPtr forceHandle = ui.Handle;
+        LoadKey();
+
+        snipItem = new ToolStripMenuItem("", null, delegate { Open(); });
+        keyItem = new ToolStripMenuItem("Change key...", null, delegate { PickKey(); });
+        startupItem = new ToolStripMenuItem("Start with Windows", null, delegate { ToggleStartup(); });
+        var menu = new ContextMenuStrip();
+        menu.Items.AddRange(new ToolStripItem[] { snipItem, keyItem, startupItem, new ToolStripSeparator(),
+            new ToolStripMenuItem("Quit", null, delegate { ExitThread(); }) });
+        menu.Opening += delegate { startupItem.Checked = StartsWithWindows(); };
+
+        tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        tray.ContextMenuStrip = menu;
+        tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Open(); };
+        ShowKey();
+        tray.Visible = true;
+
+        hook = new KeyboardHook(OnKey);
+        waiter = ThreadPool.RegisterWaitForSingleObject(snip, delegate { Later(Open); }, null, -1, false);
+        tray.ShowBalloonTip(3000, "BetterSnip is running", "Press " + KeyName(key) + " to grab your screen.", ToolTipIcon.None);
+    }
+
+    void Later(Action a)
+    {
+        try { ui.BeginInvoke(a); } catch (InvalidOperationException) { }   // shutting down
+    }
+
+    // Runs inside the keyboard hook, so it only decides and queues. True means "swallow this key".
+    bool OnKey(Keys k, bool ctrl, bool otherModifier)
+    {
+        if (picker != null)
+        {
+            if (KeyPicker.IsModifier(k)) return false;
+            Later(() => { if (picker != null) picker.Offer(k); });
+            return true;
+        }
+        if (k == key && !ctrl && !otherModifier)
+        {
+            Later(() => { if (overlay == null) Open(); else overlay.Finish(true); });
+            return true;
+        }
+        if (overlay == null || otherModifier) return false;
+        if (k == Keys.Escape && !ctrl) Later(() => { if (overlay != null) overlay.Finish(false); });
+        else if ((k == Keys.Enter && !ctrl) || (k == Keys.C && ctrl)) Later(() => { if (overlay != null) overlay.Finish(true); });
+        else if (k == Keys.Z && ctrl) Later(() => { if (overlay != null) overlay.Undo(); });
+        else return false;
+        return true;
+    }
+
+    void Open()
+    {
+        if (overlay != null || picker != null) return;
+        try { overlay = new Overlay(Screen.FromPoint(Cursor.Position).Bounds); }
+        catch (Exception e)   // e.g. the lock screen or a UAC prompt is up
+        {
+            tray.ShowBalloonTip(4000, "Couldn't grab the screen", e.Message, ToolTipIcon.Error);
+            return;
+        }
+        overlay.FormClosed += delegate { overlay.Dispose(); overlay = null; };
+        overlay.CopyFailed += delegate
+        {
+            tray.ShowBalloonTip(4000, "Couldn't copy", "Another app is using the clipboard. Try again.", ToolTipIcon.Error);
+        };
+        overlay.Show();
+        overlay.Activate();
+    }
+
+    void PickKey()
+    {
+        if (picker != null || overlay != null) return;
+        using (picker = new KeyPicker())
+        {
+            if (picker.ShowDialog() == DialogResult.OK)
+            {
+                key = picker.Picked;
+                try { File.WriteAllText(KeyFile, key.ToString()); }
+                catch (Exception e) { MessageBox.Show("The new key works until you quit, but couldn't be saved:\n" + e.Message, "BetterSnip"); }
+                ShowKey();
+            }
+        }
+        picker = null;
+    }
+
+    void LoadKey()
+    {
+        try
+        {
+            Keys k;
+            if (File.Exists(KeyFile) && Enum.TryParse(File.ReadAllText(KeyFile).Trim(), out k) && KeyPicker.Allowed(k)) key = k;
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    void ShowKey()
+    {
+        snipItem.Text = "Snip (" + KeyName(key) + ")";
+        tray.Text = "BetterSnip: press " + KeyName(key);
+    }
+
+    public static string KeyName(Keys k) { return k == Keys.PrintScreen ? "Print Screen" : k.ToString(); }
+
+    static string RunCommand { get { return "\"" + Application.ExecutablePath + "\""; } }
+
+    static bool StartsWithWindows()
+    {
+        using (var r = Registry.CurrentUser.OpenSubKey(RunKey))
+            return r != null && string.Equals(r.GetValue("BetterSnip") as string, RunCommand, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static void ToggleStartup()
+    {
+        bool on = StartsWithWindows();
+        using (var r = Registry.CurrentUser.CreateSubKey(RunKey))
+        {
+            if (on) r.DeleteValue("BetterSnip", false);
+            else r.SetValue("BetterSnip", RunCommand);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            waiter.Unregister(null);
+            hook.Dispose();
+            tray.Dispose();
+            ui.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
+// The frozen screenshot covering one monitor, with the marker and the two buttons.
+class Overlay : Form
+{
+    static readonly Color Red = Color.FromArgb(255, 30, 30);
+    static readonly Color Blue = Color.FromArgb(20, 120, 255);
+
+    readonly Bitmap shot, canvas;
+    readonly List<List<Point>> strokes = new List<List<Point>>();
+    readonly float penWidth;
+    readonly Rectangle okButton, cancelButton;
+    List<Point> current;
+    Rectangle pressed, hovered;
+
+    public event Action CopyFailed;
+
+    public Overlay(Rectangle screen)
+    {
+        shot = new Bitmap(screen.Width, screen.Height, PixelFormat.Format32bppRgb);
+        using (var g = Graphics.FromImage(shot)) g.CopyFromScreen(screen.Location, Point.Empty, screen.Size);
+        canvas = new Bitmap(shot.Width, shot.Height, PixelFormat.Format32bppRgb);
+        Redraw();
+
+        float scale = Math.Max(1f, Math.Min(screen.Width, screen.Height) / 1080f);
+        penWidth = 5 * scale;
+        int size = (int)(60 * scale), gap = (int)(18 * scale);
+        int y = screen.Height - size - (int)(70 * scale);
+        okButton = new Rectangle(screen.Width / 2 - size - gap / 2, y, size, size);
+        cancelButton = new Rectangle(okButton.Right + gap, y, size, size);
+
+        AutoScaleMode = AutoScaleMode.None;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        Bounds = screen;
+        TopMost = true;
+        ShowInTaskbar = false;
+        Text = "BetterSnip";
+        Cursor = Cursors.Cross;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Opaque, true);
+    }
+
+    public void Finish(bool copy)
+    {
+        if (copy)
+        {
+            try { Clipboard.SetDataObject(new DataObject(DataFormats.Bitmap, canvas), true, 10, 50); }
+            catch (ExternalException)
+            {
+                if (CopyFailed != null) CopyFailed();
+                return;   // stay open so the drawing isn't lost
+            }
+        }
+        Close();
+    }
+
+    public void Undo()
+    {
+        if (current != null || strokes.Count == 0) return;
+        strokes.RemoveAt(strokes.Count - 1);
+        Redraw();
+        Invalidate();
+    }
+
+    void Redraw()
+    {
+        using (var g = Graphics.FromImage(canvas))
+        {
+            var all = new Rectangle(Point.Empty, shot.Size);
+            g.DrawImage(shot, all, all, GraphicsUnit.Pixel);
+        }
+        foreach (var s in strokes)
+            for (int i = 0; i < s.Count; i++) DrawSegment(s[Math.Max(0, i - 1)], s[i]);
+    }
+
+    void DrawSegment(Point a, Point b)
+    {
+        using (var g = Graphics.FromImage(canvas))
+        using (var pen = new Pen(Red, penWidth))
+        using (var brush = new SolidBrush(Red))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (a == b) { g.FillEllipse(brush, a.X - penWidth / 2, a.Y - penWidth / 2, penWidth, penWidth); return; }
+            pen.StartCap = pen.EndCap = LineCap.Round;
+            g.DrawLine(pen, a, b);
+        }
+    }
+
+    void AddPoint(Point p)
+    {
+        Point from = current.Count == 0 ? p : current[current.Count - 1];
+        if (current.Count > 0 && from == p) return;
+        current.Add(p);
+        DrawSegment(from, p);
+        var dirty = Rectangle.FromLTRB(Math.Min(from.X, p.X), Math.Min(from.Y, p.Y), Math.Max(from.X, p.X) + 1, Math.Max(from.Y, p.Y) + 1);
+        dirty.Inflate((int)penWidth + 2, (int)penWidth + 2);
+        Invalidate(dirty);
+    }
+
+    Rectangle ButtonAt(Point p)
+    {
+        return okButton.Contains(p) ? okButton : cancelButton.Contains(p) ? cancelButton : Rectangle.Empty;
+    }
+
+    void InvalidateButtons() { Invalidate(Rectangle.Inflate(Rectangle.Union(okButton, cancelButton), 12, 12)); }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        pressed = ButtonAt(e.Location);
+        if (!pressed.IsEmpty) return;
+        current = new List<Point>();
+        strokes.Add(current);
+        AddPoint(e.Location);
+        InvalidateButtons();   // hidden while drawing, so you can draw underneath them
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        if (current != null) { AddPoint(e.Location); return; }
+        var over = ButtonAt(e.Location);
+        if (over == hovered) return;
+        hovered = over;
+        Cursor = over.IsEmpty ? Cursors.Cross : Cursors.Hand;
+        InvalidateButtons();
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        if (current != null) { current = null; InvalidateButtons(); return; }
+        var target = pressed;
+        pressed = Rectangle.Empty;
+        if (!target.IsEmpty && target == ButtonAt(e.Location)) Finish(target == okButton);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.DrawImage(canvas, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel);
+        if (current != null) return;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        DrawButton(e.Graphics, okButton, Blue, new[] { new PointF(.27f, .53f), new PointF(.43f, .69f), new PointF(.74f, .34f) });
+        DrawButton(e.Graphics, cancelButton, Red, new[] { new PointF(.32f, .32f), new PointF(.68f, .68f) },
+                                                  new[] { new PointF(.68f, .32f), new PointF(.32f, .68f) });
+    }
+
+    void DrawButton(Graphics g, Rectangle r, Color color, params PointF[][] lines)
+    {
+        if (r == hovered) r.Inflate(r.Width / 16, r.Width / 16);
+        using (var fill = new SolidBrush(color))
+        using (var ring = new Pen(Color.White, r.Width / 20f))
+        using (var mark = new Pen(Color.White, r.Width / 9f))
+        {
+            mark.StartCap = mark.EndCap = LineCap.Round;
+            mark.LineJoin = LineJoin.Round;
+            g.FillEllipse(fill, r);
+            g.DrawEllipse(ring, r);
+            foreach (var line in lines)
+                g.DrawLines(mark, Array.ConvertAll(line, p => new PointF(r.X + p.X * r.Width, r.Y + p.Y * r.Height)));
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { shot.Dispose(); canvas.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
+
+class KeyPicker : Form
+{
+    public Keys Picked;
+    readonly Label label = new Label();
+
+    public KeyPicker()
+    {
+        Text = "BetterSnip";
+        Font = new Font("Segoe UI", 11);
+        ClientSize = new Size(440, 130);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        TopMost = true;
+        label.Dock = DockStyle.Fill;
+        label.TextAlign = ContentAlignment.MiddleCenter;
+        label.Text = "Press the key you want to snip with.\n(Esc to cancel)";
+        Controls.Add(label);
+    }
+
+    public void Offer(Keys k)
+    {
+        if (k == Keys.Escape) { DialogResult = DialogResult.Cancel; return; }
+        if (!Allowed(k)) { label.Text = "You need " + k + " for normal typing.\nTry an F key, Print Screen, Pause or Insert."; return; }
+        Picked = k;
+        DialogResult = DialogResult.OK;
+    }
+
+    public static bool IsModifier(Keys k)
+    {
+        return (k >= Keys.LShiftKey && k <= Keys.RMenu) || (k >= Keys.ShiftKey && k <= Keys.Menu) || k == Keys.LWin || k == Keys.RWin;
+    }
+
+    // The key stops doing its usual job everywhere, so only offer ones people can spare.
+    public static bool Allowed(Keys k)
+    {
+        return (k >= Keys.F1 && k <= Keys.F24) || (k >= Keys.NumPad0 && k <= Keys.Divide)
+            || k == Keys.PrintScreen || k == Keys.Pause || k == Keys.Scroll || k == Keys.Insert || k == Keys.Home || k == Keys.End
+            || k == Keys.PageUp || k == Keys.PageDown || k == Keys.Apps
+            || (k >= Keys.BrowserBack && k <= Keys.LaunchApplication2);
+    }
+}
+
+// A low-level hook rather than RegisterHotKey: Windows 11 gives Print Screen to its own Snipping Tool,
+// and the hook gets there first without changing any Windows settings.
+class KeyboardHook : IDisposable
+{
+    public delegate bool Handler(Keys key, bool ctrl, bool otherModifier);
+    delegate IntPtr HookProc(int code, IntPtr msg, IntPtr data);
+
+    readonly Handler handler;
+    readonly HookProc proc;   // kept in a field so it isn't garbage collected
+    readonly IntPtr hook;
+    readonly HashSet<int> swallowed = new HashSet<int>();
+
+    public KeyboardHook(Handler handler)
+    {
+        this.handler = handler;
+        proc = OnHook;
+        hook = SetWindowsHookEx(13, proc, GetModuleHandle(null), 0);   // WH_KEYBOARD_LL
+        if (hook == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+    }
+
+    IntPtr OnHook(int code, IntPtr msg, IntPtr data)
+    {
+        if (code >= 0)
+        {
+            int vk = Marshal.ReadInt32(data);
+            bool up = (int)msg == 0x101 || (int)msg == 0x105;   // WM_KEYUP, WM_SYSKEYUP
+            if (up) { if (swallowed.Remove(vk)) return (IntPtr)1; }
+            else if (swallowed.Contains(vk)) return (IntPtr)1;  // held down: ignore auto-repeat
+            else if (handler((Keys)vk, Down(Keys.ControlKey), Down(Keys.ShiftKey) || Down(Keys.Menu) || Down(Keys.LWin) || Down(Keys.RWin)))
+            {
+                swallowed.Add(vk);
+                return (IntPtr)1;
+            }
+        }
+        return CallNextHookEx(hook, code, msg, data);
+    }
+
+    static bool Down(Keys k) { return GetAsyncKeyState((int)k) < 0; }
+
+    public void Dispose() { UnhookWindowsHookEx(hook); }
+
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr module, uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr msg, IntPtr data);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+}
