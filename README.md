@@ -1,0 +1,32 @@
+# Better Windows Utilities
+
+Small, fast replacements for the Windows tools that annoy me. Each one lives in its own folder and works on its own, so grab only what you want.
+
+| Utility | Replaces | What's better |
+| --- | --- | --- |
+| [BetterVolume](BetterVolume) | Volume mixer (`SndVol.exe`) | Stretches to fit your apps, puts the noisy ones first, switches speakers and mic in two clicks |
+| [BetterSnip](BetterSnip) | Snipping Tool | Press a key, crop, scribble in red, press it again, paste |
+
+More to come.
+
+## Get one
+
+Windows 10 or 11. In PowerShell:
+
+```powershell
+git clone https://github.com/ed-slopper/better-windows-utilities
+cd better-windows-utilities
+```
+
+Then build the one you want:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File BetterVolume\build.ps1
+powershell -ExecutionPolicy Bypass -File BetterSnip\build.ps1
+```
+
+The `.exe` lands in that utility's folder. BetterSnip builds with what's already in Windows; BetterVolume needs the free Visual Studio C++ Build Tools (the script tells you how to get them).
+
+## Adding a utility
+
+One folder per utility, with its own `README.md` and a `build.ps1` that leaves the `.exe` next to it. Then add a row to the table above.
