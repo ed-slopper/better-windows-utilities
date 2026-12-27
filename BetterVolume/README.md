@@ -4,7 +4,8 @@ The Windows volume mixer, rewritten to be quick and to stay put.
 
 ![BetterVolume](screenshot.png)
 
-- **Fits your apps**: the window starts as wide as the old mixer and stretches with the number of apps that have sound open. If the screen fills up, columns get narrower, then `Shift`+scroll moves along them.
+- **Fits your apps**: the window starts as wide as the old mixer and stretches with the number of apps that have sound open. If the screen fills up, columns get narrower, then a big scroll bar appears along the bottom (`Shift`+scroll works too).
+- **Resize it your way**: drag a side to change the width, drag the top or bottom and it snaps into stacked rows, or drag a corner to scale everything. It remembers, and double-clicking an edge or corner undoes it.
 - **Noisy apps first**: whatever is making sound goes to the front. Short pings don't count.
 - **No shuffling**: the order is locked while the window is focused or your mouse is over it. An app that closes while you're pointing at the mixer just fades, and its gap closes when you move away.
 - **Switch devices**: click the speaker at the top left for big lists of your outputs and inputs, with the same icons Windows uses. Click one and it's the default, for calls too. Devices that are turned off are listed as well; clicking one turns it on.

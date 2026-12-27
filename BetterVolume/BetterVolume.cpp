@@ -102,7 +102,7 @@ struct LookResult { int uid; int size; wstring name; HBITMAP icon; };
 // ---------------------------------------------------------------- state
 
 static HWND g_wnd;
-static int g_dpi = 96;
+static int g_dpi = 96, g_unit = 96;   // g_unit is the dpi times the user's scale
 static bool g_dark = true;
 static vector<Strip> g_strips;
 static int g_nextUid = 1;
@@ -122,9 +122,17 @@ static HFONT g_fontName, g_fontNum, g_fontGlyph, g_fontGlyphBig, g_fontTiny;
 
 static int g_stripW = 88;          // in 96-dpi units; shrinks when the screen gets full
 static int g_scroll = 0;
+static int g_cols = 1, g_rows = 1; // how the apps are stacked right now
+// What the user asked for by dragging the window's edges. Widths are in 96-dpi units.
+static int g_wantRows = 1, g_minW = 450, g_maxW = 0;   // no g_maxW: as wide as the apps need
+static double g_zoom = 1;
+static bool g_sizing = false;
+static struct { int unit, w, h; double zoom; bool bar, tight; } g_from;   // when a drag started
 static bool g_needFit = false, g_dockRight = true, g_menuOpen = false;
 static int g_hoverUid = -1, g_hoverPart = 0;
 static int g_dragUid = -1, g_dragOffset = 0;
+static bool g_barDrag = false;
+static int g_barGrab = 0;
 static int g_keyUid = -1;
 static bool g_showKeys = false;
 
@@ -138,33 +146,55 @@ static double Now() {
     QueryPerformanceCounter(&c);
     return c.QuadPart * 1000.0 / f.QuadPart;
 }
-static int S(int v) { return MulDiv(v, g_dpi, 96); }
+static int S(int v) { return MulDiv(v, g_unit, 96); }   // layout units to pixels, at the user's scale
 
 // ---------------------------------------------------------------- layout (96-dpi units)
 
 static const int kPad = 8, kMasterW = 112, kStripMax = 88, kStripMin = 60;
 static const int kIconY = 14, kIcon = 32, kNameY = 52, kNameH = 32;
 static const int kChanY = 98, kChanH = 150, kChanW = 14, kThumbW = 26, kThumbH = 8;
-static const int kNumY = 256, kNumH = 18, kMuteY = 278, kMuteH = 30, kMuteW = 40;
-static const int kHeight = 318;
+static const int kNumY = 256, kNumH = 18, kMuteY = 272, kMuteH = 24, kMuteW = 40;
+static const int kHeight = 312, kRowH = 296;   // one row, and each row stacked under it
+static const double kZoomMin = 0.5, kZoomMax = 1.6;
+static const int kBarH = 16, kBarSpace = 20;   // scroll bar, only there when the apps don't fit
 static const int kMinW = 450;      // same as SndVol's window, even with nothing to put there
 
 enum Part { PartNone, PartHead, PartChannel, PartMute };
 
 static int StripsLeft() { return S(kPad + kMasterW + 4); }
+static int BodyH() { return S(kHeight + (g_rows - 1) * kRowH); }
+static int RowOf(int i) { return i == 0 || g_rows == 1 ? 0 : std::min((i - 1) / g_cols, g_rows - 1); }
+static int RowTop(int i) { return S(RowOf(i) * kRowH); }
+// The master's slider runs the full height of the stack; the controls under it move down to match.
+static int Stretch(int i) { return i ? 0 : BodyH() - S(kHeight); }
+static int ChanTop(int i) { return RowTop(i) + S(kChanY); }
+static int ChanLen(int i) { return S(kChanH) + Stretch(i); }
 static RECT StripRect(int i) {
-    if (i == 0) return { S(kPad), S(kPad), S(kPad + kMasterW), S(kHeight - kPad) };
-    int x = StripsLeft() + (i - 1) * S(g_stripW) - g_scroll;
-    return { x, S(kPad), x + S(g_stripW), S(kHeight - kPad) };
+    if (i == 0) return { S(kPad), S(kPad), S(kPad + kMasterW), BodyH() - S(kPad) };
+    int row = RowOf(i), x = StripsLeft() + (i - 1 - row * g_cols) * S(g_stripW) - g_scroll;
+    if (g_rows == 1) x = StripsLeft() + (i - 1) * S(g_stripW) - g_scroll;
+    int y = RowTop(i);
+    return { x, y, x + S(g_stripW), row == g_rows - 1 ? BodyH() : y + S(kRowH) };
 }
 static RECT ChannelRect(int i) {
     RECT r = StripRect(i);
     int c = (r.left + r.right) / 2;
-    return { c - S(kThumbW) / 2 - 1, S(kChanY) - S(kThumbH), c + S(kThumbW) / 2 + 2, S(kChanY + kChanH) + S(kThumbH) };
+    return { c - S(kThumbW) / 2 - 1, ChanTop(i) - S(kThumbH), c + S(kThumbW) / 2 + 2, ChanTop(i) + ChanLen(i) + S(kThumbH) };
 }
 static int MaxScroll() {
-    int content = StripsLeft() + (int)(g_strips.size() - 1) * S(g_stripW) + S(kPad);
+    int n = (int)g_strips.size() - 1, cols = g_rows == 1 ? n : std::max(g_cols, n - (g_rows - 1) * g_cols);
+    int content = StripsLeft() + cols * S(g_stripW) + S(kPad);
     return std::max(0, content - g_w);
+}
+static bool HasBar() { return MaxScroll() > 0 && g_h > BodyH(); }
+static RECT BarTrack() { return { S(kPad), BodyH(), g_w - S(kPad), BodyH() + S(kBarH) }; }
+static RECT BarThumb() {
+    RECT t = BarTrack();
+    int track = t.right - t.left, view = g_w - StripsLeft(), max = std::max(1, MaxScroll());
+    int len = std::max(S(60), MulDiv(track, view, view + max));
+    t.left += MulDiv(track - len, g_scroll, max);
+    t.right = t.left + len;
+    return t;
 }
 static int IndexOf(int uid) {
     for (size_t i = 0; i < g_strips.size(); i++)
@@ -176,10 +206,11 @@ static int HitTest(POINT p, Part& part) {
     for (int i = 0; i < (int)g_strips.size(); i++) {
         if (i > 0 && p.x < StripsLeft()) break;
         RECT r = StripRect(i);
-        if (p.x < r.left || p.x >= r.right || p.y < 0 || p.y >= g_h) continue;
-        if (p.y < S(kChanY) - S(kThumbH)) part = PartHead;
-        else if (p.y < S(kNumY)) part = PartChannel;
-        else if (p.y >= S(kMuteY)) part = PartMute;
+        if (p.x < r.left || p.x >= r.right || p.y < RowTop(i) || p.y >= r.bottom) continue;
+        int y = p.y - RowTop(i);
+        if (y < S(kChanY) - S(kThumbH)) part = PartHead;
+        else if (y < S(kNumY) + Stretch(i)) part = PartChannel;
+        else if (y >= S(kMuteY) + Stretch(i)) part = PartMute;
         return i;
     }
     return -1;
@@ -249,7 +280,7 @@ static void DrawName(const wstring& s, RECT r, COLORREF c) {
     Text(g_fontName, s.c_str() + split + 1, line, c, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOCLIP);
 }
 
-static int LevelPx(const Strip& s) { return (int)(s.level * S(kChanH) + 0.5f); }
+static int LevelPx(int i) { return (int)(g_strips[i].level * ChanLen(i) + 0.5f); }
 
 static void DrawChannel(int i) {
     Strip& s = g_strips[i];
@@ -258,10 +289,10 @@ static void DrawChannel(int i) {
     RECT bg = r;
     bg.left = std::max<LONG>(bg.left, clip);
     if (bg.left < bg.right) Fill(bg, i ? T().bg : T().panel);
-    float cx = (r.left + r.right) / 2.0f, w = (float)S(kChanW), h = (float)S(kChanH), top = (float)S(kChanY);
+    float cx = (r.left + r.right) / 2.0f, w = (float)S(kChanW), h = (float)ChanLen(i), top = (float)ChanTop(i);
     float x = std::floor(cx - w / 2), bottom = top + h, rad = w / 2;
     Round(x, top, w, h, rad, T().groove, clip);
-    s.drawnLevelPx = LevelPx(s);
+    s.drawnLevelPx = LevelPx(i);
     if (s.dead) return;
     // The fill has to keep the groove's rounded bottom, so very low values are drawn at least
     // as tall as they are wide and hidden behind the thumb.
@@ -290,13 +321,13 @@ static void DrawStrip(int i) {
         if ((hover && g_hoverPart == PartHead) || g_menuOpen)
             Round((float)r.left + S(4), (float)r.top + S(2), (float)(r.right - r.left) - S(8), (float)S(kChanY - kPad - 14), (float)S(6), T().hover, 0);
     } else {
-        RECT all = { std::max<LONG>(r.left, clip), 0, r.right, g_h };
+        RECT all = { std::max<LONG>(r.left, clip), r.top, r.right, r.bottom };
         Fill(all, T().bg);
     }
 
-    int cx = (r.left + r.right) / 2;
+    int cx = (r.left + r.right) / 2, y = RowTop(i), low = y + Stretch(i);
     COLORREF text = s.dead ? T().muted : T().text;
-    RECT ico = { cx - S(kIcon) / 2, S(kIconY), cx - S(kIcon) / 2 + S(kIcon), S(kIconY + kIcon) };
+    RECT ico = { cx - S(kIcon) / 2, y + S(kIconY), cx - S(kIcon) / 2 + S(kIcon), y + S(kIconY + kIcon) };
     if (s.master || s.system) {
         const wchar_t* glyph = s.master ? L"\uE7F5" : L"\uEA8F";
         Text(g_fontGlyphBig, glyph, ico, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
@@ -314,36 +345,41 @@ static void DrawStrip(int i) {
         SelectObject(dc, old);
         DeleteDC(dc);
     }
-    RECT name = { r.left + S(5), S(kNameY), r.right - S(5), S(kNameY + kNameH) };
+    RECT name = { r.left + S(5), y + S(kNameY), r.right - S(5), y + S(kNameY + kNameH) };
     DrawName(s.name, name, text);
 
     DrawChannel(i);
 
-    RECT num = { r.left, S(kNumY), r.right, S(kNumY + kNumH) };
+    RECT num = { r.left, low + S(kNumY), r.right, low + S(kNumY + kNumH) };
     wchar_t buf[16];
     wsprintfW(buf, L"%d", (int)(s.vol * 100 + 0.5f));
     if (!s.dead) Text(g_fontNum, buf, num, s.mute ? T().dim : T().text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    RECT mute = { cx - S(kMuteW) / 2, S(kMuteY), cx + S(kMuteW) / 2, S(kMuteY + kMuteH) };
+    RECT mute = { cx - S(kMuteW) / 2, low + S(kMuteY), cx + S(kMuteW) / 2, low + S(kMuteY + kMuteH) };
     if (hover && g_hoverPart == PartMute && !s.dead)
         Round((float)mute.left, (float)mute.top, (float)(mute.right - mute.left), (float)(mute.bottom - mute.top), (float)S(5), T().hover, clip);
     if (!s.dead)
         Text(g_fontGlyph, s.mute ? L"\uE74F" : L"\uE767", mute, s.mute ? T().level : T().dim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     if (g_showKeys && s.uid == g_keyUid)
-        Round((float)r.left + S(16), (float)S(kHeight - 7), (float)(r.right - r.left) - S(32), (float)S(3), (float)S(2), T().level, clip);
+        Round((float)r.left + S(16), (float)(y + S(kNameY + kNameH + 2)), (float)(r.right - r.left) - S(32), (float)S(3), (float)S(2), T().level, clip);
     RestoreDC(g_mem, save);
 }
 
+static void DrawBar() {
+    if (!g_px || !HasBar()) return;
+    RECT t = BarTrack(), b = BarThumb();
+    Fill({ 0, t.top, g_w, g_h }, T().bg);
+    Round((float)t.left, (float)t.top, (float)(t.right - t.left), (float)(t.bottom - t.top), (float)S(8), T().panel, 0);
+    Round((float)b.left, (float)b.top, (float)(b.right - b.left), (float)(b.bottom - b.top), (float)S(8), T().muted, 0);
+    RECT dirty = { 0, t.top, g_w, g_h };
+    InvalidateRect(g_wnd, &dirty, FALSE);
+}
 static void DrawAll() {
     if (!g_px) return;
     Fill({ 0, 0, g_w, g_h }, T().bg);
     for (int i = 0; i < (int)g_strips.size(); i++) DrawStrip(i);
-    int max = MaxScroll();
-    if (max > 0) {   // thin position bar when there are more apps than fit
-        float track = (float)(g_w - StripsLeft() - S(kPad)), len = std::max(track * track / (track + max), (float)S(24));
-        Round(StripsLeft() + (track - len) * g_scroll / max, (float)g_h - S(4), len, (float)S(3), (float)S(2), T().dim, StripsLeft());
-    }
+    DrawBar();
     InvalidateRect(g_wnd, nullptr, FALSE);
 }
 static void Redraw(int i) {
@@ -676,7 +712,7 @@ static bool MouseOver() {
     POINT p;
     return GetCursorPos(&p) && WindowFromPoint(p) == g_wnd;
 }
-static bool LayoutFrozen() { return g_menuOpen || g_dragUid >= 0 || MouseOver(); }
+static bool LayoutFrozen() { return g_sizing || g_menuOpen || g_dragUid >= 0 || g_barDrag || MouseOver(); }
 static bool OrderFrozen() { return GetForegroundWindow() == g_wnd || LayoutFrozen(); }
 
 // Live apps go first; everyone keeps their place relative to the rest.
@@ -703,10 +739,42 @@ static void SortAtOpen() {
     std::stable_sort(g_strips.begin() + 1, g_strips.end(), [&](const Strip& a, const Strip& b) { return rank(a) < rank(b); });
 }
 
-// Stretch the window to the number of apps, staying on screen.
-static void FitWindow(bool first = false) {
-    if (!first && IsIconic(g_wnd)) return;
-    bool frozen = !first && LayoutFrozen();
+static void SetUnit() { g_unit = std::max(1, (int)(g_dpi * g_zoom + 0.5)); }
+
+// The space a window's contents can use on this monitor.
+static SIZE Room(MONITORINFO& mi, RECT& frame) {
+    mi = { sizeof mi };
+    GetMonitorInfoW(MonitorFromWindow(g_wnd, MONITOR_DEFAULTTONEAREST), &mi);
+    frame = {};
+    AdjustWindowRectExForDpi(&frame, (DWORD)GetWindowLongPtrW(g_wnd, GWL_STYLE), FALSE, 0, g_dpi);
+    // The bottom frame is mostly invisible, so it may hang over the edge.
+    return { mi.rcWork.right - mi.rcWork.left - (frame.right - frame.left) - MulDiv(24, g_dpi, 96), mi.rcWork.bottom - mi.rcWork.top + frame.top };
+}
+struct Layout { int rows, cols, stripW, need, h; };
+// Columns get narrower before anything has to scroll.
+static Layout Arrange(int rows, int width) {
+    int n = std::max(1, (int)g_strips.size() - 1), fixed = StripsLeft() + S(kPad);
+    Layout l;
+    l.rows = std::max(1, std::min(rows, n));
+    l.cols = (n + l.rows - 1) / l.rows;
+    l.stripW = std::max(kStripMin, std::min(kStripMax, MulDiv(std::max(0, width - fixed) / l.cols, 96, g_unit)));
+    if (l.stripW > kStripMin && fixed + l.cols * S(l.stripW) > width) l.stripW--;
+    l.need = fixed + l.cols * S(l.stripW);
+    l.h = S(kHeight + (l.rows - 1) * kRowH + (l.need > width ? kBarSpace : 0));
+    return l;
+}
+// The most rows, up to the number asked for, that the screen has the height for.
+static Layout ArrangeToFit(int rows, int width, int height) {
+    Layout l = Arrange(rows, width);
+    while (l.rows > 1 && l.h > height) l = Arrange(l.rows - 1, width);
+    return l;
+}
+static void Use(const Layout& l) { g_rows = l.rows; g_cols = l.cols; g_stripW = l.stripW; }
+
+// Stretch the window to the number of apps, staying on screen and within what the user chose.
+static void FitWindow(bool force = false) {
+    if (g_sizing || (!force && IsIconic(g_wnd))) return;
+    bool frozen = !force && LayoutFrozen();
     if (!frozen) {
         for (size_t i = g_strips.size(); i-- > 1;)
             if (g_strips[i].dead) {
@@ -714,31 +782,91 @@ static void FitWindow(bool first = false) {
                 g_strips.erase(g_strips.begin() + i);
             }
     }
-    MONITORINFO mi = { sizeof mi };
-    GetMonitorInfoW(MonitorFromWindow(g_wnd, MONITOR_DEFAULTTONEAREST), &mi);
-    RECT win;
+    MONITORINFO mi;
+    RECT frame, win;
+    SIZE room = Room(mi, frame);
     GetWindowRect(g_wnd, &win);
-    DWORD style = (DWORD)GetWindowLongPtrW(g_wnd, GWL_STYLE);
-    RECT frame = { 0, 0, 0, 0 };
-    AdjustWindowRectExForDpi(&frame, style, FALSE, 0, g_dpi);
-    int extraW = frame.right - frame.left, extraH = frame.bottom - frame.top;
-
-    int count = std::max(1, (int)g_strips.size() - 1);
-    int room = mi.rcWork.right - mi.rcWork.left - extraW - S(24);
-    int fixed = StripsLeft() + S(kPad);
-    int stripW = std::max(kStripMin, std::min(kStripMax, MulDiv((room - fixed) / count, 96, g_dpi)));
-    int w = std::min(room, std::max(S(kMinW), fixed + count * S(stripW))) + extraW, h = S(kHeight) + extraH;
+    int cap = g_maxW ? std::min<int>(room.cx, S(g_maxW)) : room.cx;
+    Layout l = ArrangeToFit(g_wantRows, cap, room.cy);
+    int w = std::min(cap, std::max(S(g_minW), l.need)) + frame.right - frame.left, h = l.h + frame.bottom - frame.top;
 
     int x = g_dockRight ? win.right - w : win.left, y = win.top;
     x = std::max<int>(mi.rcWork.left, std::min<int>(x, mi.rcWork.right - w));
-    y = std::max<int>(mi.rcWork.top, std::min<int>(y, mi.rcWork.bottom - h));
+    y = std::max<int>(mi.rcWork.top, std::min<int>(y, mi.rcWork.bottom + frame.bottom - h));
     // Never slide things out from under the mouse; finish when it leaves.
-    if (frozen && (x != win.left || stripW != g_stripW || w < win.right - win.left)) { DrawAll(); return; }
+    if (frozen && (x != win.left || y != win.top || l.stripW != g_stripW || l.rows != g_rows || (l.rows > 1 && l.cols != g_cols) || w < win.right - win.left)) { DrawAll(); return; }
     g_needFit = std::any_of(g_strips.begin(), g_strips.end(), [](const Strip& s) { return s.dead; });
-    g_stripW = stripW;
+    Use(l);
     SetWindowPos(g_wnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     g_scroll = std::min(g_scroll, MaxScroll());
     DrawAll();
+}
+
+// ---------------------------------------------------------------- resizing by hand
+
+static void StartSizing() {
+    g_from = { g_unit, g_w, g_h, g_zoom, HasBar(), HasBar() || g_stripW < kStripMax };
+}
+// Sides set the width, top and bottom snap to whole rows, corners scale everything.
+static void Sizing(WPARAM edge, RECT& r) {
+    g_sizing = true;
+    MONITORINFO mi;
+    RECT frame;
+    SIZE room = Room(mi, frame);
+    int fw = frame.right - frame.left, fh = frame.bottom - frame.top;
+    int w = r.right - r.left - fw, h = r.bottom - r.top - fh;
+    bool left = edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT;
+    bool top = edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT;
+    if (edge == WMSZ_LEFT || edge == WMSZ_RIGHT) {
+        int fixed = StripsLeft() + S(kPad);
+        w = std::max(fixed + S(kStripMin), std::min<int>(w, room.cx));
+        int full = fixed + Arrange(g_rows, room.cx).cols * S(kStripMax);
+        if (std::abs(w - full) <= S(10)) w = full;   // a small catch where everything just fits
+        g_minW = MulDiv(w, 96, g_unit);
+        g_maxW = w < full ? g_minW : 0;              // roomier than needed still stretches for new apps
+        Layout l = ArrangeToFit(g_rows, w, room.cy);
+        Use(l);
+        h = l.h;
+    } else if (edge == WMSZ_TOP || edge == WMSZ_BOTTOM) {
+        w = g_w;
+        int rows = 1 + (int)std::floor((h - S(kHeight)) / (double)S(kRowH) + 0.5);
+        Layout l = ArrangeToFit(std::max(1, rows), w, room.cy);
+        g_wantRows = l.rows;
+        Use(l);
+        h = l.h;
+    } else {
+        double w0 = g_from.w, h0 = g_from.h, k = (w * w0 + h * h0) / (w0 * w0 + h0 * h0);
+        k = std::min(k, std::max(1.0, std::min(room.cx / w0, room.cy / h0)));
+        g_zoom = std::max(kZoomMin, std::min(kZoomMax, g_from.zoom * k));
+        int before = g_unit;
+        SetUnit();
+        if (g_unit != before) MakeFonts();
+        w = MulDiv(g_from.w, g_unit, g_from.unit);
+        h = BodyH() + (g_from.bar ? S(kBarSpace) : 0);
+        if (g_from.tight && !g_maxW) g_minW = g_maxW = MulDiv(g_from.w, 96, g_from.unit);   // keep showing the same part
+    }
+    if (left) r.left = r.right - w - fw; else r.right = r.left + w + fw;
+    if (top) r.top = r.bottom - h - fh; else r.bottom = r.top + h + fh;
+    g_scroll = std::min(g_scroll, MaxScroll());
+}
+static void EndSizing() {
+    if (!g_sizing) return;
+    g_sizing = false;
+    if (g_unit != g_from.unit) for (Strip& s : g_strips) RequestLook(s);   // sharp icons for the new size
+    FitWindow(true);
+}
+// Double-clicking an edge puts back what dragging it changed.
+static bool ResetEdge(WPARAM hit) {
+    if (hit == HTLEFT || hit == HTRIGHT) { g_minW = kMinW; g_maxW = 0; }
+    else if (hit == HTTOP || hit == HTBOTTOM) g_wantRows = 1;
+    else if (hit == HTTOPLEFT || hit == HTTOPRIGHT || hit == HTBOTTOMLEFT || hit == HTBOTTOMRIGHT) {
+        g_zoom = 1;
+        SetUnit();
+        MakeFonts();
+        for (Strip& s : g_strips) RequestLook(s);
+    } else return false;
+    FitWindow(true);
+    return true;
 }
 
 // ---------------------------------------------------------------- the tick: meters, changes, order
@@ -805,10 +933,10 @@ static void Tick() {
         }
         float target = s.mute ? 0 : std::min(1.0f, peak) * s.vol;
         s.level = std::max(target, s.level - (float)(dt / 600));
-        if (visible && LevelPx(s) != s.drawnLevelPx) RedrawChannel(i);
+        if (visible && LevelPx(i) != s.drawnLevelPx) RedrawChannel(i);
     }
 
-    if (!OrderFrozen() && SortLiveFirst()) { g_scroll = 0; DrawAll(); }
+    if (!OrderFrozen() && SortLiveFirst()) DrawAll();
     if (g_needFit) FitWindow();
     FlyTick(dt);
 }
@@ -1146,6 +1274,10 @@ static void SaveSettings() {
         WriteSetting(L"Y", (DWORD)r.top);
         WriteSetting(L"DockRight", g_dockRight);
     }
+    WriteSetting(L"Rows", g_wantRows);
+    WriteSetting(L"MinWidth", g_minW);
+    WriteSetting(L"MaxWidth", g_maxW);
+    WriteSetting(L"Scale", (DWORD)(g_zoom * 1000 + 0.5));
 }
 
 // ---------------------------------------------------------------- window
@@ -1160,11 +1292,16 @@ static void SetHover(int uid, int part) {
 }
 static void DragTo(int y) {
     int i = IndexOf(g_dragUid);
-    if (i >= 0) SetVolume(i, 1.0f - (float)(y - g_dragOffset - S(kChanY)) / S(kChanH));
+    if (i >= 0) SetVolume(i, 1.0f - (float)(y - g_dragOffset - ChanTop(i)) / ChanLen(i));
 }
 static void ScrollBy(int px) {
     int s = std::max(0, std::min(MaxScroll(), g_scroll + px));
     if (s != g_scroll) { g_scroll = s; DrawAll(); }
+}
+static void BarTo(int x) {
+    RECT t = BarTrack(), b = BarThumb();
+    int travel = (t.right - t.left) - (b.right - b.left);
+    if (travel > 0) ScrollBy(MulDiv(x - g_barGrab - t.left, MaxScroll(), travel) - g_scroll);
 }
 static void OnKey(WPARAM k) {
     int i = std::max(0, IndexOf(g_keyUid)), last = (int)g_strips.size() - 1;
@@ -1215,20 +1352,35 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == WA_ACTIVE && g_strips.size() > 1 && !LayoutFrozen()) {
             double now = Now();
             for (Strip& s : g_strips) s.live = now - s.lastHeard < kGapMs && s.heardFor >= kBumpAfterMs / 2;
-            if (SortLiveFirst()) { g_scroll = 0; DrawAll(); }
+            if (SortLiveFirst()) DrawAll();
         }
         return 0;
+    case WM_ENTERSIZEMOVE:
+        StartSizing();
+        return 0;
+    case WM_SIZING:
+        Sizing(wp, *(RECT*)lp);
+        return TRUE;
+    case WM_GETMINMAXINFO:
+        ((MINMAXINFO*)lp)->ptMinTrackSize = { 80, 80 };   // Sizing() has the real limits
+        return 0;
+    case WM_NCLBUTTONDBLCLK:
+        if (ResetEdge(wp)) return 0;
+        break;
     case WM_EXITSIZEMOVE: {
         MONITORINFO mi = { sizeof mi };
         GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
         RECT r;
         GetWindowRect(h, &r);
         g_dockRight = mi.rcWork.right - r.right < S(40);   // parked at the right edge: grow leftwards
+        EndSizing();
         return 0;
     }
     case WM_MOUSEMOVE: {
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        if (g_dragUid >= 0) { DragTo(p.y); return 0; }
+        // Paint right away: a fast mouse would otherwise keep putting it off, which looks jumpy.
+        if (g_dragUid >= 0) { DragTo(p.y); UpdateWindow(h); return 0; }
+        if (g_barDrag) { BarTo(p.x); UpdateWindow(h); return 0; }
         Part part;
         int i = HitTest(p, part);
         SetHover(i < 0 ? -1 : g_strips[i].uid, part);
@@ -1242,6 +1394,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK: {
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (HasBar() && p.y >= BodyH()) {   // moves with the mouse from wherever it was, never jumps to it
+            g_barGrab = p.x - BarThumb().left;
+            g_barDrag = true;
+            SetCapture(h);
+            return 0;
+        }
         Part part;
         int i = HitTest(p, part);
         if (i < 0) return 0;
@@ -1250,7 +1408,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (part == PartHead && i == 0) DeviceMenu();
         else if (part == PartMute) ToggleMute(i);
         else if (part == PartChannel && !g_strips[i].dead) {
-            int thumb = S(kChanY) + (int)((1 - g_strips[i].vol) * S(kChanH));
+            int thumb = ChanTop(i) + (int)((1 - g_strips[i].vol) * ChanLen(i));
             g_dragOffset = std::abs(p.y - thumb) <= S(kThumbH) ? p.y - thumb : 0;   // grabbing the thumb doesn't nudge it
             g_dragUid = g_strips[i].uid;
             SetCapture(h);
@@ -1259,10 +1417,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONUP:
-        if (g_dragUid >= 0) ReleaseCapture();
+        if (g_dragUid >= 0 || g_barDrag) ReleaseCapture();
         return 0;
     case WM_CAPTURECHANGED:
         g_dragUid = -1;
+        g_barDrag = false;
         return 0;
     case WM_CONTEXTMENU:
         DeviceMenu();
@@ -1275,6 +1434,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Part part;
         int i = HitTest(p, part);
         if (i >= 0) SetVolume(i, g_strips[i].vol + notches * 0.02f);
+        else ScrollBy((int)(-notches * S(g_stripW)));   // over the scroll bar
         return 0;
     }
     case WM_MOUSEHWHEEL:
@@ -1298,6 +1458,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DPICHANGED: {
         g_dpi = HIWORD(wp);
+        SetUnit();
         MakeFonts();
         RECT* r = (RECT*)lp;
         SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1355,14 +1516,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_keyUid = master.uid;
 
     g_dockRight = ReadSetting(L"DockRight", 1) != 0;
+    g_wantRows = std::max(1, std::min(20, (int)ReadSetting(L"Rows", 1)));
+    g_minW = std::max(0, std::min(20000, (int)ReadSetting(L"MinWidth", kMinW)));
+    g_maxW = std::max(0, std::min(20000, (int)ReadSetting(L"MaxWidth", 0)));
+    g_zoom = std::max(kZoomMin, std::min(kZoomMax, ReadSetting(L"Scale", 1000) / 1000.0));
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int x = (int)ReadSetting(L"X", (DWORD)(work.right - 12)), y = (int)ReadSetting(L"Y", (DWORD)work.bottom);
     if (g_dockRight) x -= 300;
-    g_wnd = CreateWindowExW(0, kClass, kTitle, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+    g_wnd = CreateWindowExW(0, kClass, kTitle, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
                             x, y, 300, 300, nullptr, nullptr, inst, nullptr);
     if (!g_wnd) return 1;
     g_dpi = GetDpiForWindow(g_wnd);
+    SetUnit();
     ReadTheme();
     MakeFonts();
 
