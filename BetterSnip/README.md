@@ -17,8 +17,8 @@ Also: `Ctrl+Z` undoes the last stroke (or the crop, if you haven't drawn anythin
 Windows 10 or 11, nothing to install. In PowerShell:
 
 ```powershell
-git clone https://github.com/ed-slopper/bettersnip
-cd bettersnip
+git clone https://github.com/ed-slopper/better-windows-utilities
+cd better-windows-utilities\BetterSnip
 powershell -ExecutionPolicy Bypass -File build.ps1
 .\BetterSnip.exe
 ```
