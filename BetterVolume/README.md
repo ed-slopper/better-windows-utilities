@@ -1,5 +1,9 @@
 # BetterVolume
 
+[![BetterVolume in 20 seconds: noisy apps first, switching devices, resizing, scrolling, stacking and scaling](demo.gif)](demo.mp4)
+
+*Click for the full-quality video. The apps and devices in it are samples.*
+
 The Windows volume mixer, rewritten to be quick and to stay put.
 
 ![BetterVolume](screenshot.png)
