@@ -1,12 +1,14 @@
 // BetterSnip: press a key, crop, draw on it in red, press the key again, paste it anywhere.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -46,6 +48,7 @@ class App : ApplicationContext
     Keys key = Keys.PrintScreen;
     Overlay overlay;
     KeyPicker picker;
+    System.Windows.Forms.Timer pasteTimer;
 
     public App(EventWaitHandle snip)
     {
@@ -115,9 +118,57 @@ class App : ApplicationContext
         {
             tray.ShowBalloonTip(4000, "Couldn't copy", "Another app is using the clipboard. Try again.", ToolTipIcon.Error);
         };
+        overlay.UploadClicked += OpenImgur;
         overlay.Show();
         overlay.Activate();
     }
+
+    // Imgur no longer hands out API keys, so this uses its normal upload page: the snip is already
+    // on the clipboard, so open the page and paste it in.
+    void OpenImgur()
+    {
+        try { Process.Start("https://imgur.com/upload"); }
+        catch (Exception e)
+        {
+            tray.ShowBalloonTip(4000, "Couldn't open Imgur", e.Message, ToolTipIcon.Error);
+            return;
+        }
+        PasteIntoImgur();
+    }
+
+    // Presses Ctrl+V once an Imgur page has been in front for a moment. Gives up after 20 seconds.
+    void PasteIntoImgur()
+    {
+        if (pasteTimer != null) pasteTimer.Dispose();
+        var timer = pasteTimer = new System.Windows.Forms.Timer { Interval = 100 };
+        string before = ForegroundTitle();
+        bool changed = false;   // so an Imgur tab that was already open doesn't get the paste
+        int ticks = 0, readyTicks = 0;
+        timer.Tick += delegate
+        {
+            string title = ForegroundTitle();
+            changed |= title != before;
+            // Case matters: while loading, the title is the lowercase address.
+            readyTicks = changed && title.Contains("Imgur") ? readyTicks + 1 : 0;
+            bool ready = readyTicks >= 20 && Control.ModifierKeys == Keys.None;
+            if (!ready && ++ticks < 200) return;
+            timer.Dispose();
+            if (pasteTimer == timer) pasteTimer = null;
+            if (ready) SendKeys.SendWait("^v");
+            else tray.ShowBalloonTip(5000, "Your snip is copied", "Press Ctrl+V on the Imgur page to upload it.", ToolTipIcon.None);
+        };
+        timer.Start();
+    }
+
+    static string ForegroundTitle()
+    {
+        var text = new StringBuilder(512);
+        GetWindowText(GetForegroundWindow(), text, text.Capacity);
+        return text.ToString();
+    }
+
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int max);
 
     void PickKey()
     {
@@ -197,6 +248,7 @@ class App : ApplicationContext
         if (disposing)
         {
             waiter.Unregister(null);
+            if (pasteTimer != null) pasteTimer.Dispose();
             hook.Dispose();
             tray.Dispose();
             ui.Dispose();
@@ -211,19 +263,20 @@ class Overlay : Form
 {
     static readonly Color Red = Color.FromArgb(255, 30, 30);
     static readonly Color Blue = Color.FromArgb(20, 120, 255);
+    static readonly Color Green = Color.FromArgb(27, 183, 110);
     static readonly Color Gray = Color.FromArgb(70, 74, 84);
 
     readonly Bitmap shot, canvas, dimmed;
     readonly List<List<Point>> strokes = new List<List<Point>>();
     readonly float scale, penWidth;
-    Rectangle undoButton, okButton, cancelButton;   // empty until the crop is chosen
+    Rectangle undoButton, okButton, cancelButton, uploadButton;   // empty until the crop is chosen
     bool cropping = true;
     Point? cropStart;
     Rectangle crop;   // while cropping, the selection so far
     List<Point> current;
     Rectangle pressed, hovered;
 
-    public event Action CopyFailed;
+    public event Action CopyFailed, UploadClicked;
 
     public Overlay(Rectangle screen)
     {
@@ -250,7 +303,8 @@ class Overlay : Form
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Opaque, true);
     }
 
-    public void Finish(bool copy)
+    // False means the copy failed and the overlay is still open.
+    public bool Finish(bool copy)
     {
         if (copy)
         {
@@ -264,10 +318,11 @@ class Overlay : Form
             catch (ExternalException)
             {
                 if (CopyFailed != null) CopyFailed();
-                return;   // stay open so the drawing isn't lost
+                return false;   // stay open so the drawing isn't lost
             }
         }
         Close();
+        return true;
     }
 
     public void Undo()
@@ -276,7 +331,7 @@ class Overlay : Form
         if (strokes.Count == 0)   // nothing left to undo but the crop itself
         {
             cropping = true;
-            crop = undoButton = okButton = cancelButton = hovered = pressed = Rectangle.Empty;
+            crop = undoButton = okButton = cancelButton = uploadButton = hovered = pressed = Rectangle.Empty;
             Cursor = Cursors.Cross;
             Invalidate();
             return;
@@ -348,11 +403,12 @@ class Overlay : Form
         int y = crop.Bottom + gap;
         if (y + size + gap > shot.Height) y = crop.Top - gap - size;
         if (y < gap) y = Math.Min(crop.Bottom, shot.Height - (int)(52 * scale)) - gap - size;
-        int width = size * 3 + gap * 2;
+        int width = size * 4 + gap * 5;
         int x = Math.Max(gap, Math.Min(shot.Width - gap - width, crop.X + (crop.Width - width) / 2));
         undoButton = new Rectangle(x, y, size, size);
         okButton = new Rectangle(undoButton.Right + gap, y, size, size);
         cancelButton = new Rectangle(okButton.Right + gap, y, size, size);
+        uploadButton = new Rectangle(cancelButton.Right + gap * 3, y, size, size);   // set apart: it puts the snip online
     }
 
     static Rectangle Between(Point a, Point b)
@@ -362,10 +418,12 @@ class Overlay : Form
 
     Rectangle ButtonAt(Point p)
     {
-        return undoButton.Contains(p) ? undoButton : okButton.Contains(p) ? okButton : cancelButton.Contains(p) ? cancelButton : Rectangle.Empty;
+        foreach (var button in new[] { undoButton, okButton, cancelButton, uploadButton })
+            if (button.Contains(p)) return button;
+        return Rectangle.Empty;
     }
 
-    void InvalidateButtons() { Invalidate(Rectangle.Inflate(Rectangle.Union(undoButton, cancelButton), 12, 12)); }
+    void InvalidateButtons() { Invalidate(Rectangle.Inflate(Rectangle.Union(undoButton, uploadButton), 12, 12)); }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
@@ -408,7 +466,11 @@ class Overlay : Form
         var target = pressed;
         pressed = Rectangle.Empty;
         if (target.IsEmpty || target != ButtonAt(e.Location)) return;
-        if (target != undoButton) Finish(target == okButton);
+        if (target == uploadButton)
+        {
+            if (Finish(true) && UploadClicked != null) UploadClicked();
+        }
+        else if (target != undoButton) Finish(target == okButton);
         else if (strokes.Count > 0) Undo();   // unlike Ctrl+Z, extra clicks never throw away the crop
     }
 
@@ -421,6 +483,8 @@ class Overlay : Form
         if (cropping || current != null) return;
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
         DrawUndoButton(e.Graphics);
+        DrawButton(e.Graphics, uploadButton, Green, new[] { new PointF(.50f, .74f), new PointF(.50f, .28f) },
+                                                    new[] { new PointF(.30f, .47f), new PointF(.50f, .27f), new PointF(.70f, .47f) });
         DrawButton(e.Graphics, okButton, Blue, new[] { new PointF(.27f, .53f), new PointF(.43f, .69f), new PointF(.74f, .34f) });
         DrawButton(e.Graphics, cancelButton, Red, new[] { new PointF(.32f, .32f), new PointF(.68f, .68f) },
                                                   new[] { new PointF(.68f, .32f), new PointF(.32f, .68f) });

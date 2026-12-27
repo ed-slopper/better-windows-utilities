@@ -8,6 +8,7 @@ Press a key, your screen freezes, crop the bit you want, scribble on it in red, 
 - **Print Screen again, or the blue ✓**: copy it and close
 - **Red ✗**: close without copying
 - **Gray ↶**: undo the last stroke
+- **Green ↑**: copy it, open Imgur's upload page in your browser and paste it in. Anyone with the link can see what you upload.
 
 Also: `Ctrl+Z` undoes the last stroke (or the crop, if you haven't drawn anything), `Enter` or `Ctrl+C` copies, `Esc` cancels.
 
@@ -28,5 +29,6 @@ It sits in the tray. Right-click it to change the key, start it with Windows, or
 
 - If your key is Print Screen, BetterSnip checks on launch whether Windows is set to open the Snipping Tool with it, and turns that off. It stays off after you quit. To turn it back on: Settings > Accessibility > Keyboard > "Use the Print screen key to open screen capture".
 - `Win+Shift+S`, `Alt+Print Screen` and `Win+Print Screen` still work as normal.
-- Nothing is saved to disk or sent anywhere. The picture only goes to your clipboard.
+- Nothing is saved to disk, and nothing goes online unless you click the green ↑. Otherwise the picture only goes to your clipboard.
+- The green ↑ waits for the Imgur page to come to the front, then presses `Ctrl+V` for you. If the page is slow or you switch windows, press `Ctrl+V` there yourself.
 - The key won't work while a program running as administrator is in front, unless BetterSnip is running as administrator too.
