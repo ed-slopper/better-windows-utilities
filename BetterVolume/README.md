@@ -21,6 +21,10 @@ The Windows volume mixer, rewritten to be quick and to stay put.
 
 The bright bar inside each slider is how loud that app is right now.
 
+## Get it
+
+[Download BetterVolume.exe](https://github.com/ed-slopper/better-windows-utilities/releases/latest/download/BetterVolume.exe) and run it. The programs aren't signed, so Windows may warn you the first time: click **More info**, then **Run anyway**.
+
 ## Build
 
 ```powershell

@@ -11,7 +11,16 @@ More to come.
 
 ## Get one
 
-Windows 10 or 11. In PowerShell:
+Windows 10 or 11, nothing to install. Download it and run it:
+
+- [BetterVolume.exe](https://github.com/ed-slopper/better-windows-utilities/releases/latest/download/BetterVolume.exe)
+- [BetterSnip.exe](https://github.com/ed-slopper/better-windows-utilities/releases/latest/download/BetterSnip.exe)
+
+The programs aren't signed, so Windows may warn you the first time: click **More info**, then **Run anyway**. All versions are on the [releases page](https://github.com/ed-slopper/better-windows-utilities/releases).
+
+## Build it yourself
+
+In PowerShell:
 
 ```powershell
 git clone https://github.com/ed-slopper/better-windows-utilities
