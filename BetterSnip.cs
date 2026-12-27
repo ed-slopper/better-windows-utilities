@@ -69,7 +69,9 @@ class App : ApplicationContext
 
         hook = new KeyboardHook(OnKey);
         waiter = ThreadPool.RegisterWaitForSingleObject(snip, delegate { Later(Open); }, null, -1, false);
-        tray.ShowBalloonTip(3000, "BetterSnip is running", "Press " + KeyName(key) + " to grab your screen.", ToolTipIcon.None);
+        string tip = "Press " + KeyName(key) + " to grab your screen.";
+        if (TakePrintScreen()) tip += " Windows' own Print Screen shortcut for Snipping Tool is now off.";
+        tray.ShowBalloonTip(3000, "BetterSnip is running", tip, ToolTipIcon.None);
     }
 
     void Later(Action a)
@@ -128,9 +130,29 @@ class App : ApplicationContext
                 try { File.WriteAllText(KeyFile, key.ToString()); }
                 catch (Exception e) { MessageBox.Show("The new key works until you quit, but couldn't be saved:\n" + e.Message, "BetterSnip"); }
                 ShowKey();
+                TakePrintScreen();
             }
         }
         picker = null;
+    }
+
+    // Turns off "Use the Print screen key to open screen capture" in Windows, if that's the key we use.
+    // A missing value counts as on, because that's the Windows 11 default. True means it was changed.
+    bool TakePrintScreen()
+    {
+        if (key != Keys.PrintScreen) return false;
+        const string name = "PrintScreenKeyForSnippingEnabled";
+        try
+        {
+            using (var r = Registry.CurrentUser.CreateSubKey(@"Control Panel\Keyboard"))
+            {
+                if (0.Equals(r.GetValue(name))) return false;
+                r.SetValue(name, 0, RegistryValueKind.DWord);
+                return true;
+            }
+        }
+        catch (UnauthorizedAccessException) { return false; }   // locked down; the keyboard hook still wins
+        catch (System.Security.SecurityException) { return false; }
     }
 
     void LoadKey()
@@ -498,7 +520,7 @@ class KeyPicker : Form
 }
 
 // A low-level hook rather than RegisterHotKey: Windows 11 gives Print Screen to its own Snipping Tool,
-// and the hook gets there first without changing any Windows settings.
+// and the hook gets there first even before the setting change in TakePrintScreen has kicked in.
 class KeyboardHook : IDisposable
 {
     public delegate bool Handler(Keys key, bool ctrl, bool otherModifier);

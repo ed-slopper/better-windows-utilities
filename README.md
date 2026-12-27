@@ -26,6 +26,7 @@ It sits in the tray. Right-click it to change the key, start it with Windows, or
 
 ## Good to know
 
-- While it's running, plain Print Screen opens BetterSnip instead of the Windows Snipping Tool. `Win+Shift+S`, `Alt+Print Screen` and `Win+Print Screen` still work as normal.
+- If your key is Print Screen, BetterSnip checks on launch whether Windows is set to open the Snipping Tool with it, and turns that off. It stays off after you quit. To turn it back on: Settings > Accessibility > Keyboard > "Use the Print screen key to open screen capture".
+- `Win+Shift+S`, `Alt+Print Screen` and `Win+Print Screen` still work as normal.
 - Nothing is saved to disk or sent anywhere. The picture only goes to your clipboard.
 - The key won't work while a program running as administrator is in front, unless BetterSnip is running as administrator too.
