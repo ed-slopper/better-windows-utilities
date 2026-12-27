@@ -184,16 +184,17 @@ class App : ApplicationContext
 }
 
 // The frozen screenshot covering one monitor. First you drag out a crop (or click for the whole
-// screen), then you draw inside it with the marker and finish with the two buttons.
+// screen), then you draw inside it with the marker and finish with the buttons.
 class Overlay : Form
 {
     static readonly Color Red = Color.FromArgb(255, 30, 30);
     static readonly Color Blue = Color.FromArgb(20, 120, 255);
+    static readonly Color Gray = Color.FromArgb(70, 74, 84);
 
     readonly Bitmap shot, canvas, dimmed;
     readonly List<List<Point>> strokes = new List<List<Point>>();
     readonly float scale, penWidth;
-    Rectangle okButton, cancelButton;   // empty until the crop is chosen
+    Rectangle undoButton, okButton, cancelButton;   // empty until the crop is chosen
     bool cropping = true;
     Point? cropStart;
     Rectangle crop;   // while cropping, the selection so far
@@ -253,7 +254,7 @@ class Overlay : Form
         if (strokes.Count == 0)   // nothing left to undo but the crop itself
         {
             cropping = true;
-            crop = okButton = cancelButton = hovered = pressed = Rectangle.Empty;
+            crop = undoButton = okButton = cancelButton = hovered = pressed = Rectangle.Empty;
             Cursor = Cursors.Cross;
             Invalidate();
             return;
@@ -325,9 +326,10 @@ class Overlay : Form
         int y = crop.Bottom + gap;
         if (y + size + gap > shot.Height) y = crop.Top - gap - size;
         if (y < gap) y = Math.Min(crop.Bottom, shot.Height - (int)(52 * scale)) - gap - size;
-        int width = size * 2 + gap;
+        int width = size * 3 + gap * 2;
         int x = Math.Max(gap, Math.Min(shot.Width - gap - width, crop.X + (crop.Width - width) / 2));
-        okButton = new Rectangle(x, y, size, size);
+        undoButton = new Rectangle(x, y, size, size);
+        okButton = new Rectangle(undoButton.Right + gap, y, size, size);
         cancelButton = new Rectangle(okButton.Right + gap, y, size, size);
     }
 
@@ -338,10 +340,10 @@ class Overlay : Form
 
     Rectangle ButtonAt(Point p)
     {
-        return okButton.Contains(p) ? okButton : cancelButton.Contains(p) ? cancelButton : Rectangle.Empty;
+        return undoButton.Contains(p) ? undoButton : okButton.Contains(p) ? okButton : cancelButton.Contains(p) ? cancelButton : Rectangle.Empty;
     }
 
-    void InvalidateButtons() { Invalidate(Rectangle.Inflate(Rectangle.Union(okButton, cancelButton), 12, 12)); }
+    void InvalidateButtons() { Invalidate(Rectangle.Inflate(Rectangle.Union(undoButton, cancelButton), 12, 12)); }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
@@ -383,7 +385,9 @@ class Overlay : Form
         }
         var target = pressed;
         pressed = Rectangle.Empty;
-        if (!target.IsEmpty && target == ButtonAt(e.Location)) Finish(target == okButton);
+        if (target.IsEmpty || target != ButtonAt(e.Location)) return;
+        if (target != undoButton) Finish(target == okButton);
+        else if (strokes.Count > 0) Undo();   // unlike Ctrl+Z, extra clicks never throw away the crop
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -394,9 +398,37 @@ class Overlay : Form
         if (!crop.IsEmpty) e.Graphics.DrawRectangle(Pens.White, crop.X - 1, crop.Y - 1, crop.Width + 1, crop.Height + 1);
         if (cropping || current != null) return;
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        DrawUndoButton(e.Graphics);
         DrawButton(e.Graphics, okButton, Blue, new[] { new PointF(.27f, .53f), new PointF(.43f, .69f), new PointF(.74f, .34f) });
         DrawButton(e.Graphics, cancelButton, Red, new[] { new PointF(.32f, .32f), new PointF(.68f, .68f) },
                                                   new[] { new PointF(.68f, .32f), new PointF(.32f, .68f) });
+    }
+
+    // Faded when there is nothing to undo.
+    void DrawUndoButton(Graphics g)
+    {
+        bool enabled = strokes.Count > 0;
+        var r = undoButton;
+        if (enabled && r == hovered) r.Inflate(r.Width / 16, r.Width / 16);
+        var white = Color.FromArgb(enabled ? 255 : 90, Color.White);
+        using (var fill = new SolidBrush(Color.FromArgb(enabled ? 255 : 130, Gray)))
+        using (var ring = new Pen(white, r.Width / 20f))
+        using (var mark = new Pen(white, r.Width / 11f))
+        using (var arrow = new GraphicsPath())
+        {
+            mark.StartCap = mark.EndCap = LineCap.Round;
+            mark.LineJoin = LineJoin.Round;
+            g.FillEllipse(fill, r);
+            g.DrawEllipse(ring, r);
+            // One path, so the faded version has no darker spots where lines overlap.
+            Func<float, float, PointF> at = (x, y) => new PointF(r.X + x * r.Width, r.Y + y * r.Height);
+            arrow.AddLines(new[] { at(.40f, .26f), at(.27f, .40f), at(.40f, .54f) });
+            arrow.StartFigure();
+            arrow.AddLine(at(.27f, .40f), at(.56f, .40f));
+            arrow.AddArc(r.X + .41f * r.Width, r.Y + .40f * r.Height, .30f * r.Width, .30f * r.Height, 270, 180);
+            arrow.AddLine(at(.56f, .70f), at(.42f, .70f));
+            g.DrawPath(mark, arrow);
+        }
     }
 
     void DrawButton(Graphics g, Rectangle r, Color color, params PointF[][] lines)

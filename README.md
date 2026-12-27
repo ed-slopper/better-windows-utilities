@@ -7,6 +7,7 @@ Press a key, your screen freezes, crop the bit you want, scribble on it in red, 
 - **Drag again**: draw inside it with the red marker
 - **Print Screen again, or the blue ✓**: copy it and close
 - **Red ✗**: close without copying
+- **Gray ↶**: undo the last stroke
 
 Also: `Ctrl+Z` undoes the last stroke (or the crop, if you haven't drawn anything), `Enter` or `Ctrl+C` copies, `Esc` cancels.
 
