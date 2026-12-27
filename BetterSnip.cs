@@ -1,4 +1,4 @@
-// BetterSnip: press a key, draw on your screen in red, press it again, paste it anywhere.
+// BetterSnip: press a key, crop, draw on it in red, press the key again, paste it anywhere.
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -183,16 +183,20 @@ class App : ApplicationContext
     }
 }
 
-// The frozen screenshot covering one monitor, with the marker and the two buttons.
+// The frozen screenshot covering one monitor. First you drag out a crop (or click for the whole
+// screen), then you draw inside it with the marker and finish with the two buttons.
 class Overlay : Form
 {
     static readonly Color Red = Color.FromArgb(255, 30, 30);
     static readonly Color Blue = Color.FromArgb(20, 120, 255);
 
-    readonly Bitmap shot, canvas;
+    readonly Bitmap shot, canvas, dimmed;
     readonly List<List<Point>> strokes = new List<List<Point>>();
-    readonly float penWidth;
-    readonly Rectangle okButton, cancelButton;
+    readonly float scale, penWidth;
+    Rectangle okButton, cancelButton;   // empty until the crop is chosen
+    bool cropping = true;
+    Point? cropStart;
+    Rectangle crop;   // while cropping, the selection so far
     List<Point> current;
     Rectangle pressed, hovered;
 
@@ -204,13 +208,13 @@ class Overlay : Form
         using (var g = Graphics.FromImage(shot)) g.CopyFromScreen(screen.Location, Point.Empty, screen.Size);
         canvas = new Bitmap(shot.Width, shot.Height, PixelFormat.Format32bppRgb);
         Redraw();
+        dimmed = new Bitmap(shot);
+        using (var g = Graphics.FromImage(dimmed))
+        using (var shade = new SolidBrush(Color.FromArgb(120, 0, 0, 0)))
+            g.FillRectangle(shade, 0, 0, dimmed.Width, dimmed.Height);
 
-        float scale = Math.Max(1f, Math.Min(screen.Width, screen.Height) / 1080f);
+        scale = Math.Max(1f, Math.Min(screen.Width, screen.Height) / 1080f);
         penWidth = 5 * scale;
-        int size = (int)(60 * scale), gap = (int)(18 * scale);
-        int y = screen.Height - size - (int)(70 * scale);
-        okButton = new Rectangle(screen.Width / 2 - size - gap / 2, y, size, size);
-        cancelButton = new Rectangle(okButton.Right + gap, y, size, size);
 
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
@@ -227,7 +231,13 @@ class Overlay : Form
     {
         if (copy)
         {
-            try { Clipboard.SetDataObject(new DataObject(DataFormats.Bitmap, canvas), true, 10, 50); }
+            // Copying before choosing a crop takes the whole screen.
+            var area = crop.IsEmpty ? new Rectangle(Point.Empty, shot.Size) : crop;
+            try
+            {
+                using (var result = canvas.Clone(area, PixelFormat.Format32bppRgb))
+                    Clipboard.SetDataObject(new DataObject(DataFormats.Bitmap, result), true, 10, 50);
+            }
             catch (ExternalException)
             {
                 if (CopyFailed != null) CopyFailed();
@@ -239,7 +249,15 @@ class Overlay : Form
 
     public void Undo()
     {
-        if (current != null || strokes.Count == 0) return;
+        if (current != null || cropping) return;
+        if (strokes.Count == 0)   // nothing left to undo but the crop itself
+        {
+            cropping = true;
+            crop = okButton = cancelButton = hovered = pressed = Rectangle.Empty;
+            Cursor = Cursors.Cross;
+            Invalidate();
+            return;
+        }
         strokes.RemoveAt(strokes.Count - 1);
         Redraw();
         Invalidate();
@@ -262,6 +280,7 @@ class Overlay : Form
         using (var pen = new Pen(Red, penWidth))
         using (var brush = new SolidBrush(Red))
         {
+            g.SetClip(crop);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             if (a == b) { g.FillEllipse(brush, a.X - penWidth / 2, a.Y - penWidth / 2, penWidth, penWidth); return; }
             pen.StartCap = pen.EndCap = LineCap.Round;
@@ -275,9 +294,46 @@ class Overlay : Form
         if (current.Count > 0 && from == p) return;
         current.Add(p);
         DrawSegment(from, p);
-        var dirty = Rectangle.FromLTRB(Math.Min(from.X, p.X), Math.Min(from.Y, p.Y), Math.Max(from.X, p.X) + 1, Math.Max(from.Y, p.Y) + 1);
+        var dirty = Between(from, p);
         dirty.Inflate((int)penWidth + 2, (int)penWidth + 2);
         Invalidate(dirty);
+    }
+
+    void DragCrop(Point p)
+    {
+        var old = crop;
+        crop = Between(cropStart.Value, p);
+        crop.Intersect(new Rectangle(Point.Empty, shot.Size));
+        Invalidate(Rectangle.Inflate(old.IsEmpty ? crop : Rectangle.Union(old, crop), 4, 4));
+    }
+
+    void EndCrop(Point p)
+    {
+        DragCrop(p);
+        int click = (int)(6 * scale);   // a click can wobble a little
+        if (crop.Width <= click && crop.Height <= click) crop = new Rectangle(Point.Empty, shot.Size);
+        cropStart = null;
+        cropping = false;
+        PlaceButtons();
+        Invalidate();
+    }
+
+    // Below the crop if there's room, else above it, else inside its bottom edge.
+    void PlaceButtons()
+    {
+        int size = (int)(60 * scale), gap = (int)(18 * scale);
+        int y = crop.Bottom + gap;
+        if (y + size + gap > shot.Height) y = crop.Top - gap - size;
+        if (y < gap) y = Math.Min(crop.Bottom, shot.Height - (int)(52 * scale)) - gap - size;
+        int width = size * 2 + gap;
+        int x = Math.Max(gap, Math.Min(shot.Width - gap - width, crop.X + (crop.Width - width) / 2));
+        okButton = new Rectangle(x, y, size, size);
+        cancelButton = new Rectangle(okButton.Right + gap, y, size, size);
+    }
+
+    static Rectangle Between(Point a, Point b)
+    {
+        return Rectangle.FromLTRB(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y), Math.Max(a.X, b.X) + 1, Math.Max(a.Y, b.Y) + 1);
     }
 
     Rectangle ButtonAt(Point p)
@@ -290,6 +346,7 @@ class Overlay : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
+        if (cropping) { cropStart = e.Location; return; }
         pressed = ButtonAt(e.Location);
         if (!pressed.IsEmpty) return;
         current = new List<Point>();
@@ -300,6 +357,7 @@ class Overlay : Form
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
+        if (cropping) { if (cropStart != null) DragCrop(e.Location); return; }
         if (current != null) { AddPoint(e.Location); return; }
         var over = ButtonAt(e.Location);
         if (over == hovered) return;
@@ -311,7 +369,18 @@ class Overlay : Form
     protected override void OnMouseUp(MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
-        if (current != null) { current = null; InvalidateButtons(); return; }
+        if (cropping) { if (cropStart != null) EndCrop(e.Location); return; }
+        if (current != null)
+        {
+            // A stroke that never touched the crop is invisible, so don't make undo step through it.
+            bool visible = false;
+            for (int i = 0; i < current.Count; i++)
+                visible |= Rectangle.Inflate(Between(current[Math.Max(0, i - 1)], current[i]), (int)penWidth / 2, (int)penWidth / 2).IntersectsWith(crop);
+            if (!visible) strokes.Remove(current);
+            current = null;
+            InvalidateButtons();
+            return;
+        }
         var target = pressed;
         pressed = Rectangle.Empty;
         if (!target.IsEmpty && target == ButtonAt(e.Location)) Finish(target == okButton);
@@ -319,8 +388,11 @@ class Overlay : Form
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        e.Graphics.DrawImage(canvas, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel);
-        if (current != null) return;
+        e.Graphics.DrawImage(dimmed, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel);
+        var bright = Rectangle.Intersect(crop, e.ClipRectangle);
+        if (!bright.IsEmpty) e.Graphics.DrawImage(canvas, bright, bright, GraphicsUnit.Pixel);
+        if (!crop.IsEmpty) e.Graphics.DrawRectangle(Pens.White, crop.X - 1, crop.Y - 1, crop.Width + 1, crop.Height + 1);
+        if (cropping || current != null) return;
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
         DrawButton(e.Graphics, okButton, Blue, new[] { new PointF(.27f, .53f), new PointF(.43f, .69f), new PointF(.74f, .34f) });
         DrawButton(e.Graphics, cancelButton, Red, new[] { new PointF(.32f, .32f), new PointF(.68f, .68f) },
@@ -345,7 +417,7 @@ class Overlay : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { shot.Dispose(); canvas.Dispose(); }
+        if (disposing) { shot.Dispose(); canvas.Dispose(); dimmed.Dispose(); }
         base.Dispose(disposing);
     }
 }

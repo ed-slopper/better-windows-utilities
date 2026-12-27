@@ -1,13 +1,14 @@
 # BetterSnip
 
-Press a key, your screen freezes, scribble on it in red, press the key again. It's on your clipboard, ready to paste.
+Press a key, your screen freezes, crop the bit you want, scribble on it in red, press the key again. It's on your clipboard, ready to paste.
 
 - **Print Screen**: grab the screen the mouse is on
-- **Drag**: draw with the red marker
+- **Drag**: crop to the part you want, or just click once to keep the whole screen
+- **Drag again**: draw inside it with the red marker
 - **Print Screen again, or the blue ✓**: copy it and close
 - **Red ✗**: close without copying
 
-Also: `Ctrl+Z` undoes the last stroke, `Enter` or `Ctrl+C` copies, `Esc` cancels.
+Also: `Ctrl+Z` undoes the last stroke (or the crop, if you haven't drawn anything), `Enter` or `Ctrl+C` copies, `Esc` cancels.
 
 ## Get it
 
