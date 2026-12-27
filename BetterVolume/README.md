@@ -4,10 +4,10 @@ The Windows volume mixer, rewritten to be quick and to stay put.
 
 ![BetterVolume](screenshot.png)
 
-- **Fits your apps**: the window stretches and shrinks with the number of apps that have sound open. If the screen fills up, columns get narrower, then `Shift`+scroll moves along them.
+- **Fits your apps**: the window starts as wide as the old mixer and stretches with the number of apps that have sound open. If the screen fills up, columns get narrower, then `Shift`+scroll moves along them.
 - **Noisy apps first**: whatever is making sound goes to the front. Short pings don't count.
 - **No shuffling**: the order is locked while the window is focused or your mouse is over it. An app that closes while you're pointing at the mixer just fades, and its gap closes when you move away.
-- **Switch devices**: click the speaker at the top left, pick an output or a microphone, and it becomes the Windows default (for calls too).
+- **Switch devices**: click the speaker at the top left for big lists of your outputs and inputs, with the same icons Windows uses. Click one and it's the default, for calls too. Devices that are turned off are listed as well; clicking one turns it on.
 - **Fast**: opens in about 50 ms, against about 170 ms for `SndVol.exe` (median of 12 launches each on one PC, until the window is visible).
 
 ## Using it
@@ -16,7 +16,7 @@ The Windows volume mixer, rewritten to be quick and to stay put.
 | --- | --- |
 | Drag or click a slider, or scroll over it | Change the volume |
 | Speaker icon at the bottom | Mute |
-| Click the top left, or right-click anywhere | Devices, always on top, Windows sound settings |
+| Click the top left, or right-click anywhere | Pick your output and input |
 | `←` `→` `↑` `↓`, `M`, `Enter`, `Esc` | Pick a column, change it, mute, device menu, close |
 
 The bright bar inside each slider is how loud that app is right now.

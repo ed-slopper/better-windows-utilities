@@ -40,7 +40,6 @@ static const wchar_t* kRegKey = L"Software\\BetterVolume";
 
 enum { WM_APP_LOOK = WM_APP + 1 };
 enum { TIMER_TICK = 1 };
-enum { CMD_TOPMOST = 1, CMD_SETTINGS, CMD_OUTPUT = 1000, CMD_INPUT = 2000 };
 
 // How sound decides the order. An app has to be heard for a moment before it is bumped to
 // the front, and stays "live" through short gaps, so pings and pauses don't move anything.
@@ -123,7 +122,7 @@ static HFONT g_fontName, g_fontNum, g_fontGlyph, g_fontGlyphBig, g_fontTiny;
 
 static int g_stripW = 88;          // in 96-dpi units; shrinks when the screen gets full
 static int g_scroll = 0;
-static bool g_needFit = false, g_dockRight = true, g_topmost = false, g_menuOpen = false;
+static bool g_needFit = false, g_dockRight = true, g_menuOpen = false;
 static int g_hoverUid = -1, g_hoverPart = 0;
 static int g_dragUid = -1, g_dragOffset = 0;
 static int g_keyUid = -1;
@@ -148,6 +147,7 @@ static const int kIconY = 14, kIcon = 32, kNameY = 52, kNameH = 32;
 static const int kChanY = 98, kChanH = 150, kChanW = 14, kThumbW = 26, kThumbH = 8;
 static const int kNumY = 256, kNumH = 18, kMuteY = 278, kMuteH = 30, kMuteW = 40;
 static const int kHeight = 318;
+static const int kMinW = 450;      // same as SndVol's window, even with nothing to put there
 
 enum Part { PartNone, PartHead, PartChannel, PartMute };
 
@@ -540,17 +540,18 @@ public:
 static ComPtr<DeviceEvents> g_deviceEvents;
 static ComPtr<SessionEvents> g_sessionEvents;
 
-static wstring DeviceName(IMMDevice* d) {
+static wstring DeviceText(IMMDevice* d, const PROPERTYKEY& key) {
     ComPtr<IPropertyStore> store;
     wstring out;
     if (d && SUCCEEDED(d->OpenPropertyStore(STGM_READ, &store))) {
         PROPVARIANT v;
         PropVariantInit(&v);
-        if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &v)) && v.vt == VT_LPWSTR) out = v.pwszVal;
+        if (SUCCEEDED(store->GetValue(key, &v)) && v.vt == VT_LPWSTR) out = v.pwszVal;
         PropVariantClear(&v);
     }
     return out;
 }
+static wstring DeviceName(IMMDevice* d) { return DeviceText(d, PKEY_Device_FriendlyName); }
 static wstring DeviceId(IMMDevice* d) {
     PWSTR id;
     if (!d || FAILED(d->GetId(&id))) return L"";
@@ -726,7 +727,7 @@ static void FitWindow(bool first = false) {
     int room = mi.rcWork.right - mi.rcWork.left - extraW - S(24);
     int fixed = StripsLeft() + S(kPad);
     int stripW = std::max(kStripMin, std::min(kStripMax, MulDiv((room - fixed) / count, 96, g_dpi)));
-    int w = std::min(room, fixed + count * S(stripW)) + extraW, h = S(kHeight) + extraH;
+    int w = std::min(room, std::max(S(kMinW), fixed + count * S(stripW))) + extraW, h = S(kHeight) + extraH;
 
     int x = g_dockRight ? win.right - w : win.left, y = win.top;
     x = std::max<int>(mi.rcWork.left, std::min<int>(x, mi.rcWork.right - w));
@@ -742,10 +743,12 @@ static void FitWindow(bool first = false) {
 
 // ---------------------------------------------------------------- the tick: meters, changes, order
 
+static void FlyReload();
+static void FlyTick(double dt);
 static void Tick() {
     double now = Now(), dt = std::min(now - g_lastTick, 300.0);
     g_lastTick = now;
-    if (g_devicesDirty.exchange(false)) { g_sessionsDirty = false; LoadDevices(); }
+    if (g_devicesDirty.exchange(false)) { g_sessionsDirty = false; LoadDevices(); FlyReload(); }
     if (g_sessionsDirty.exchange(false)) LoadSessions();
 
     // Volume keys should feel instant, so the master is read every tick. Apps rarely change
@@ -807,67 +810,323 @@ static void Tick() {
 
     if (!OrderFrozen() && SortLiveFirst()) { g_scroll = 0; DrawAll(); }
     if (g_needFit) FitWindow();
+    FlyTick(dt);
 }
 
 static void StartTimer() { SetTimer(g_wnd, TIMER_TICK, IsIconic(g_wnd) ? 250 : 15, nullptr); }
 
 // ---------------------------------------------------------------- device menu
 
-static void SetDefaultDevice(const wstring& id) {
-    ComPtr<IPolicyConfig> policy;
-    if (FAILED(CoCreateInstance(CLSID_PolicyConfigClient, nullptr, CLSCTX_ALL, __uuidof(IPolicyConfig), (void**)policy.GetAddressOf()))) { MessageBeep(MB_ICONERROR); return; }
-    HRESULT hr = S_OK;
-    for (ERole r : { eConsole, eMultimedia, eCommunications }) {
-        HRESULT h = policy->SetDefaultEndpoint(id.c_str(), r);
-        if (FAILED(h)) hr = h;
-    }
-    if (FAILED(hr)) MessageBoxW(g_wnd, L"Windows wouldn't switch to that device.", kTitle, MB_ICONWARNING);
+struct MenuDevice { wstring id, name; bool active; };
+
+static ComPtr<IPolicyConfig> Policy() {
+    ComPtr<IPolicyConfig> p;
+    CoCreateInstance(CLSID_PolicyConfigClient, nullptr, CLSCTX_ALL, __uuidof(IPolicyConfig), (void**)p.GetAddressOf());
+    return p;
 }
-static vector<wstring> AddDevices(HMENU menu, EDataFlow flow, UINT base) {
-    vector<wstring> ids;
-    ComPtr<IMMDevice> def;
-    g_enum->GetDefaultAudioEndpoint(flow, eMultimedia, &def);
-    wstring defId = DeviceId(def.Get());
-    ComPtr<IMMDeviceCollection> all;
-    UINT n = 0;
-    if (SUCCEEDED(g_enum->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &all))) all->GetCount(&n);
-    for (UINT i = 0; i < n; i++) {
-        ComPtr<IMMDevice> d;
-        if (FAILED(all->Item(i, &d))) continue;
-        wstring id = DeviceId(d.Get()), label = L"    ";
-        for (wchar_t c : DeviceName(d.Get())) { label += c; if (c == L'&') label += c; }
-        AppendMenuW(menu, MF_STRING, base + ids.size(), label.c_str());
-        if (id == defId) CheckMenuRadioItem(menu, base + (UINT)ids.size(), base + (UINT)ids.size(), base + (UINT)ids.size(), MF_BYCOMMAND);
-        ids.push_back(id);
+static void Complain(const wchar_t* what) { MessageBoxW(g_wnd, what, kTitle, MB_ICONWARNING); }
+
+static bool TurnOn(const MenuDevice& d) {
+    auto policy = Policy();
+    if (policy && SUCCEEDED(policy->SetEndpointVisibility(d.id.c_str(), TRUE))) return true;
+    Complain(L"Windows wouldn't turn that device on.");
+    return false;
+}
+static void SetDefaultDevice(const MenuDevice& d) {
+    if (!d.active) {   // picking a device that's off turns it on first; that takes Windows a moment
+        if (!TurnOn(d)) return;
+        for (int i = 0; i < 20; i++) {
+            ComPtr<IMMDevice> dev;
+            DWORD state = 0;
+            if (SUCCEEDED(g_enum->GetDevice(d.id.c_str(), &dev)) && SUCCEEDED(dev->GetState(&state)) && state == DEVICE_STATE_ACTIVE) break;
+            Sleep(50);
+        }
     }
-    if (ids.empty()) AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"    None connected");
-    return ids;
+    auto policy = Policy();
+    bool ok = policy != nullptr;
+    for (ERole r : { eConsole, eMultimedia, eCommunications })
+        if (ok) ok = SUCCEEDED(policy->SetDefaultEndpoint(d.id.c_str(), r));
+    if (!ok) Complain(L"Windows wouldn't switch to that device.");
+}
+// The device panel: outputs on the left, inputs on the right, in the style of the classic
+// Sound window. Click a row and it's the default.
+
+struct FlyDevice : MenuDevice {
+    wstring maker;
+    HICON icon = nullptr;
+    bool input = false, isDefault = false, isCalls = false;
+    ComPtr<IAudioMeterInformation> meter;
+    float level = 0;
+    int drawn = 0;
+    RECT row = {};
+};
+static const int kFlyPad = 8, kFlyCol = 316, kFlyHead = 34, kFlyRow = 68, kFlyRowMin = 44, kFlyMeterH = 40;
+
+static HWND g_fly;
+static vector<FlyDevice> g_flyDevs;
+static int g_flyHot = -1;
+static double g_flyClosed = -1e12;
+
+// The drawing helpers paint on the main window's buffer; this points them at the panel's.
+static struct { HDC mem; HBITMAP bmp; uint32_t* px; int w, h; } g_flyCanvas;
+struct OnFlyCanvas {
+    int scroll = g_scroll;
+    OnFlyCanvas() { Swap(); }
+    ~OnFlyCanvas() { Swap(); g_scroll = scroll; }
+    static void Swap() {
+        std::swap(g_mem, g_flyCanvas.mem); std::swap(g_memBmp, g_flyCanvas.bmp); std::swap(g_px, g_flyCanvas.px);
+        std::swap(g_w, g_flyCanvas.w); std::swap(g_h, g_flyCanvas.h);
+    }
+};
+
+static RECT FlyMeter(const RECT& r) {
+    int cy = (r.top + r.bottom) / 2;
+    return { r.right - S(20), cy - S(kFlyMeterH) / 2, r.right - S(14), cy + S(kFlyMeterH) / 2 };
+}
+static void RoundRect(const RECT& r, int rad, COLORREF c) {
+    Round((float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top), (float)S(rad), c, 0);
+}
+static void FlyDrawMeter(FlyDevice& d, COLORREF back) {
+    RECT m = FlyMeter(d.row);
+    Fill(m, back);
+    if (!d.active) return;
+    RoundRect(m, 3, T().groove);
+    d.drawn = (int)(d.level * S(kFlyMeterH));
+    if (d.drawn > 0) { m.top = m.bottom - std::max(d.drawn, S(6)); RoundRect(m, 3, T().level); }
+}
+static COLORREF FlyRowColor(int i) { return i == g_flyHot ? T().hover : T().panel; }
+
+static void FlyDrawRow(int i) {
+    FlyDevice& d = g_flyDevs[i];
+    const RECT& r = d.row;
+    COLORREF back = FlyRowColor(i);
+    if (i == g_flyHot) RoundRect(r, 6, back);
+    int cy = (r.top + r.bottom) / 2, size = S(40);
+    RECT ico = { r.left + S(10), cy - size / 2, r.left + S(10) + size, cy - size / 2 + size };
+    if (d.icon) DrawIconEx(g_mem, ico.left, ico.top, d.icon, size, size, 0, nullptr, DI_NORMAL);
+    if (!d.active) {   // greyed out, like Windows does it
+        GdiFlush();
+        for (int y = std::max<int>(0, ico.top); y < std::min<int>(g_h, ico.bottom); y++)
+            for (int x = ico.left; x < ico.right; x++) {
+                uint32_t& p = g_px[(size_t)y * g_w + x];
+                int grey = (((p >> 16) & 255) * 3 + ((p >> 8) & 255) * 6 + (p & 255)) / 10;
+                grey = (grey + GetRValue(back)) / 2;
+                p = (grey << 16) | (grey << 8) | grey;
+            }
+    }
+    if (d.isDefault || d.isCalls) {
+        RECT b = { ico.right - S(14), ico.bottom - S(15), ico.right + S(4), ico.bottom + S(3) };
+        RoundRect(b, 9, d.isDefault ? RGB(16, 137, 62) : RGB(0, 103, 192));
+        Text(g_fontTiny, d.isDefault ? L"\uE73E" : L"\uE717", b, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+    }
+    const wchar_t* status = !d.active ? L"Off (click to turn on and use)" : d.isDefault && d.isCalls ? L"Default device"
+        : d.isDefault ? L"Default device (not for calls)" : d.isCalls ? L"Default for calls" : L"Ready";
+    bool tall = r.bottom - r.top >= S(58);
+    int lineH = S(17), y = cy - lineH * (tall ? 3 : 2) / 2;
+    auto line = [&](HFONT f, const wchar_t* s, COLORREF c) {
+        RECT t = { ico.right + S(14), y, r.right - S(30), y + lineH };
+        Text(f, s, t, c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += lineH;
+    };
+    line(g_fontNum, d.name.c_str(), d.active ? T().text : T().dim);
+    if (tall) line(g_fontName, d.maker.c_str(), T().dim);
+    line(g_fontName, status, d.isDefault ? T().text : T().dim);
+    FlyDrawMeter(d, back);
+}
+
+static void FlyDraw() {
+    if (!g_fly) return;
+    OnFlyCanvas use;
+    if (!g_px) return;
+    Fill({ 0, 0, g_w, g_h }, T().bg);
+    for (int col = 0; col < 2; col++) {
+        int x = S(kFlyPad) + col * S(kFlyCol + kFlyPad);
+        RECT card = { x, S(kFlyPad), x + S(kFlyCol), g_h - S(kFlyPad) };
+        RoundRect(card, 8, T().panel);
+        RECT head = { x + S(14), card.top + S(4), card.right, card.top + S(kFlyHead) };
+        Text(g_fontNum, col ? L"Input" : L"Output", head, T().text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (std::none_of(g_flyDevs.begin(), g_flyDevs.end(), [&](const FlyDevice& d) { return d.input == (col == 1); })) {
+            head.top = head.bottom; head.bottom += S(40);
+            Text(g_fontName, L"None connected", head, T().dim, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+    for (int i = 0; i < (int)g_flyDevs.size(); i++) FlyDrawRow(i);
+    InvalidateRect(g_fly, nullptr, FALSE);
+}
+
+static HICON DeviceIcon(IMMDevice* d) {   // e.g. "%windir%\system32\mmres.dll,-3010"
+    wstring where = DeviceText(d, PKEY_DeviceClass_IconPath);
+    size_t comma = where.rfind(L',');
+    if (comma == wstring::npos) return nullptr;
+    wchar_t path[MAX_PATH];
+    ExpandEnvironmentStringsW(where.substr(0, comma).c_str(), path, MAX_PATH);
+    HICON icon = nullptr;
+    SHDefExtractIconW(path, _wtoi(where.c_str() + comma + 1), 0, &icon, nullptr, S(40));
+    return icon;
+}
+static void FlyFree() {
+    for (FlyDevice& d : g_flyDevs) if (d.icon) DestroyIcon(d.icon);
+    g_flyDevs.clear();
+}
+static void FlyLoad() {
+    FlyFree();
+    for (EDataFlow flow : { eRender, eCapture }) {
+        wstring def[2];
+        ERole roles[2] = { eMultimedia, eCommunications };
+        for (int i = 0; i < 2; i++) {
+            ComPtr<IMMDevice> d;
+            g_enum->GetDefaultAudioEndpoint(flow, roles[i], &d);
+            def[i] = DeviceId(d.Get());
+        }
+        for (DWORD state : { DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED }) {   // the ones that are off go last
+            ComPtr<IMMDeviceCollection> all;
+            UINT n = 0;
+            if (SUCCEEDED(g_enum->EnumAudioEndpoints(flow, state, &all))) all->GetCount(&n);
+            for (UINT i = 0; i < n; i++) {
+                ComPtr<IMMDevice> d;
+                if (FAILED(all->Item(i, &d))) continue;
+                FlyDevice f;
+                f.id = DeviceId(d.Get());
+                f.name = DeviceText(d.Get(), PKEY_Device_DeviceDesc);
+                f.maker = DeviceText(d.Get(), PKEY_DeviceInterface_FriendlyName);
+                f.icon = DeviceIcon(d.Get());
+                f.active = state == DEVICE_STATE_ACTIVE;
+                f.input = flow == eCapture;
+                f.isDefault = f.id == def[0];
+                f.isCalls = f.id == def[1];
+                if (f.active) d->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr, (void**)f.meter.GetAddressOf());
+                g_flyDevs.push_back(std::move(f));
+            }
+        }
+    }
+    if (g_flyHot >= (int)g_flyDevs.size()) g_flyHot = -1;
+}
+// Sizes the panel to its devices and opens it just under the master's icon.
+static void FlyPlace() {
+    int outs = (int)std::count_if(g_flyDevs.begin(), g_flyDevs.end(), [](const FlyDevice& d) { return !d.input; });
+    int most = std::max({ outs, (int)g_flyDevs.size() - outs, 1 });
+    MONITORINFO mi = { sizeof mi };
+    GetMonitorInfoW(MonitorFromWindow(g_wnd, MONITOR_DEFAULTTONEAREST), &mi);
+    int chrome = S(kFlyPad + kFlyHead + 6 + kFlyPad);
+    int rowH = std::max(S(kFlyRowMin), std::min<int>(S(kFlyRow), (mi.rcWork.bottom - mi.rcWork.top - chrome - S(16)) / most));
+    int w = S(kFlyPad * 3 + kFlyCol * 2), h = chrome + most * rowH;
+    int at[2] = { 0, 0 };
+    for (FlyDevice& d : g_flyDevs) {
+        int x = S(kFlyPad) + d.input * S(kFlyCol + kFlyPad), y = S(kFlyPad + kFlyHead) + at[d.input]++ * rowH;
+        d.row = { x + S(4), y, x + S(kFlyCol - 4), y + rowH };
+    }
+    { OnFlyCanvas use; ResizeBuffer(w, h); }
+    POINT p = { S(kPad), S(kChanY - 10) };
+    ClientToScreen(g_wnd, &p);
+    int x = std::max<int>(mi.rcWork.left + S(8), std::min<int>(p.x, mi.rcWork.right - w - S(8)));
+    int y = std::max<int>(mi.rcWork.top + S(8), std::min<int>(p.y, mi.rcWork.bottom - h - S(8)));
+    SetWindowPos(g_fly, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void FlyReload() {
+    if (!g_fly) return;
+    FlyLoad();
+    FlyPlace();
+    FlyDraw();
+}
+static void FlyTick(double dt) {
+    if (!g_fly) return;
+    OnFlyCanvas use;
+    for (int i = 0; i < (int)g_flyDevs.size(); i++) {
+        FlyDevice& d = g_flyDevs[i];
+        float p = 0;
+        if (d.meter) d.meter->GetPeakValue(&p);
+        d.level = std::max(std::min(p, 1.0f), d.level - (float)(dt / 600));
+        if ((int)(d.level * S(kFlyMeterH)) == d.drawn) continue;
+        FlyDrawMeter(d, FlyRowColor(i));
+        RECT m = FlyMeter(d.row);
+        InvalidateRect(g_fly, &m, FALSE);
+    }
+}
+
+static void FlyClick(int i) {
+    if (i < 0 || i >= (int)g_flyDevs.size()) return;
+    MenuDevice d = g_flyDevs[i];
+    SetDefaultDevice(d);
+    FlyReload();   // stays open so you can see it move, and pick a mic too
+}
+static int FlyHit(POINT p) {
+    for (int i = 0; i < (int)g_flyDevs.size(); i++) if (PtInRect(&g_flyDevs[i].row, p)) return i;
+    return -1;
+}
+static void FlyKey(WPARAM k) {
+    int n = (int)g_flyDevs.size();
+    if (k == VK_ESCAPE) { DestroyWindow(g_fly); return; }
+    if (!n) return;
+    if (k == VK_RETURN || k == VK_SPACE) { FlyClick(g_flyHot); return; }
+    if (k == VK_DOWN || k == VK_RIGHT) g_flyHot = (g_flyHot + 1) % n;
+    else if (k == VK_UP || k == VK_LEFT) g_flyHot = (std::max(g_flyHot, 0) + n - 1) % n;
+    else return;
+    FlyDraw();
+}
+static LRESULT CALLBACK FlyProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT r = ps.rcPaint;
+        BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, g_flyCanvas.mem, r.left, r.top, SRCCOPY);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) PostMessageW(h, WM_CLOSE, 0, 0);
+        return 0;
+    case WM_MOUSEMOVE: {
+        int i = FlyHit(p);
+        if (i != g_flyHot) { g_flyHot = i; FlyDraw(); }
+        TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 };
+        TrackMouseEvent(&t);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_flyHot = -1;
+        FlyDraw();
+        return 0;
+    case WM_LBUTTONUP:
+        FlyClick(FlyHit(p));
+        return 0;
+    case WM_KEYDOWN:
+        FlyKey(wp);
+        return 0;
+    case WM_DESTROY:
+        g_fly = nullptr;
+        g_menuOpen = false;
+        g_flyClosed = Now();
+        FlyFree();
+        Redraw(0);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
 }
 static void DeviceMenu() {
-    HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"Output (speakers, headphones)");
-    vector<wstring> outs = AddDevices(menu, eRender, CMD_OUTPUT);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"Input (microphone)");
-    vector<wstring> ins = AddDevices(menu, eCapture, CMD_INPUT);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (g_topmost ? MF_CHECKED : 0), CMD_TOPMOST, L"Always on top");
-    AppendMenuW(menu, MF_STRING, CMD_SETTINGS, L"Windows sound settings");
-
-    POINT p = { S(kPad + 4), S(kChanY - 10) };
-    ClientToScreen(g_wnd, &p);
+    if (g_fly || Now() - g_flyClosed < 200) return;   // the click that closed it shouldn't reopen it
+    static bool registered = [] {
+        WNDCLASSEXW wc = { sizeof wc };
+        wc.style = CS_DROPSHADOW;
+        wc.lpfnWndProc = FlyProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"BetterVolumeDevices";
+        return RegisterClassExW(&wc) != 0;
+    }();
+    if (!registered) return;
+    g_fly = CreateWindowExW(WS_EX_TOOLWINDOW, L"BetterVolumeDevices", L"Sound devices", WS_POPUP, 0, 0, 10, 10, g_wnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_fly) return;
+    int corners = 2;
+    DwmSetWindowAttribute(g_fly, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corners, sizeof corners);
     g_menuOpen = true;
+    g_flyHot = -1;
+    FlyReload();
+    ShowWindow(g_fly, SW_SHOW);
     Redraw(0);
-    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, 0, g_wnd, nullptr);
-    g_menuOpen = false;
-    DestroyMenu(menu);
-    Redraw(0);
-    if (cmd == CMD_TOPMOST) {
-        g_topmost = !g_topmost;
-        SetWindowPos(g_wnd, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    } else if (cmd == CMD_SETTINGS) ShellExecuteW(nullptr, nullptr, L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
-    else if (cmd >= CMD_INPUT) SetDefaultDevice(ins[cmd - CMD_INPUT]);
-    else if (cmd >= CMD_OUTPUT) SetDefaultDevice(outs[cmd - CMD_OUTPUT]);
 }
 
 // ---------------------------------------------------------------- settings
@@ -887,7 +1146,6 @@ static void SaveSettings() {
         WriteSetting(L"Y", (DWORD)r.top);
         WriteSetting(L"DockRight", g_dockRight);
     }
-    WriteSetting(L"Topmost", g_topmost);
 }
 
 // ---------------------------------------------------------------- window
@@ -1052,7 +1310,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_needFit = true;
         return 0;
     case WM_SETTINGCHANGE:
-        if (lp && wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0) { ReadTheme(); DrawAll(); }
+        if (lp && wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0) { ReadTheme(); DrawAll(); FlyDraw(); }
         return 0;
     case WM_DESTROY:
         SaveSettings();
@@ -1097,12 +1355,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_keyUid = master.uid;
 
     g_dockRight = ReadSetting(L"DockRight", 1) != 0;
-    g_topmost = ReadSetting(L"Topmost", 0) != 0;
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int x = (int)ReadSetting(L"X", (DWORD)(work.right - 12)), y = (int)ReadSetting(L"Y", (DWORD)work.bottom);
     if (g_dockRight) x -= 300;
-    g_wnd = CreateWindowExW(g_topmost ? WS_EX_TOPMOST : 0, kClass, kTitle, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+    g_wnd = CreateWindowExW(0, kClass, kTitle, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                             x, y, 300, 300, nullptr, nullptr, inst, nullptr);
     if (!g_wnd) return 1;
     g_dpi = GetDpiForWindow(g_wnd);
