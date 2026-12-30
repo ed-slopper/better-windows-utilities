@@ -22,7 +22,7 @@ EXE = str(pathlib.Path(__file__).resolve().parent.parent / 'BetterPaint.exe')
 
 SELECT, PENCIL, FILL, TEXT, ERASER, PICK, BRUSH = range(100, 107)
 CROP, ROT, ROTL, ROT180, FLIPH, FLIPV, UNDO, REDO, NEW, OPEN, SAVE, COPY, CUT, PASTE, DEL, ALL, ESC, ZIN, ZOUT, Z100, FIT, SAVENOW, CLOSETAB, NEXT, PREV = range(120, 145)
-PLUS = 168
+PLUS, RIBBON = 168, 169
 SHAPE, PAL, SIZE = 200, 300, 1000
 RED, YELLOW, GREEN, BLUE, WHITE, BLACK = PAL + 3, PAL + 5, PAL + 6, PAL + 7, PAL + 10, PAL
 C = {RED: (237, 28, 36), YELLOW: (255, 242, 0), GREEN: (34, 177, 76), BLUE: (0, 162, 232), WHITE: (255, 255, 255), BLACK: (0, 0, 0)}
@@ -297,6 +297,15 @@ try:
         app.close(); app = App(home); app.cmd(NEW); app.click(9, 9); app.state(); check('also after a restart', app.path() == other / 'Drawing 2.png', app.path())
         app.cmd(SIZE + 7); app.close(); app = App(home); n = app.state().count(); app.click(100, 100)
         check('tool and size are remembered', app.state().count() == n + 49, app.state().count() - n); app.cmd(SIZE + 1)
+        # hiding the tools
+        def caret(h): l = (app.size()[0] - app.S(20)) | app.S(40 + h - 13) << 16; app.mouse(0x201, l, 1); app.mouse(0x202, l)
+        dot = app.S(300) | app.S(300) << 16
+        def press(): app.mouse(0x201, dot, 1); app.mouse(0x202, dot)
+        press(); n = app.state().count(); caret(104); press(); check('the ^ hides the tools and the drawing stays put', app.state().count() == n, app.state().count() - n)
+        app.shot('13-hidden'); l = app.S(300) | app.S(100) << 16; app.mouse(0x201, l, 1); app.mouse(0x202, l)
+        check('the space they took is canvas', app.state().count() == n + 1); app.close(); app = App(home)
+        app.mouse(0x201, l + app.S(5), 1); app.mouse(0x202, l + app.S(5)); check('they stay hidden after a restart', app.state().count() == n + 2)
+        caret(24); press(); check('the v brings them back', app.state().count() == n + 2); app.mouse(0x201, l, 1); app.mouse(0x202, l); check('in their old place', app.state().count() == n + 2); app.shot('14-back')
         # other pictures, and drawings changed elsewhere
         im = Image.new('RGB', (64, 32), (1, 2, 3)); im.putpixel((0, 0), (250, 9, 9)); im.save(root / 'a b.png'); raw = (root / 'a b.png').read_bytes()
         subprocess.run([EXE, '--home', str(home), str(root / 'a b.png')], startupinfo=quiet(), timeout=10); d = app.state()

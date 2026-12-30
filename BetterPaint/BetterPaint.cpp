@@ -49,7 +49,7 @@ enum Id {
     C_CROP = 120, C_ROTATE, C_ROTATELEFT, C_ROTATE180, C_FLIPH, C_FLIPV, C_UNDO, C_REDO, C_NEW, C_OPEN, C_SAVE,
     C_COPY, C_CUT, C_PASTE, C_DELETE, C_SELALL, C_ESC, C_ZOOMIN, C_ZOOMOUT, C_ZOOM100, C_FIT,
     C_SAVENOW, C_CLOSETAB, C_NEXTTAB, C_PREVTAB,
-    B_ROTATEMENU = 160, B_FLIPMENU, B_COLOR1, B_COLOR2, B_WHEEL, B_ZOOMMENU, B_ZOOMBAR, B_SIZEBAR, B_NEWTAB,
+    B_ROTATEMENU = 160, B_FLIPMENU, B_COLOR1, B_COLOR2, B_WHEEL, B_ZOOMMENU, B_ZOOMBAR, B_SIZEBAR, B_NEWTAB, B_RIBBON,
     SHAPE0 = 200, PALETTE0 = 300, SETSIZE0 = 1000 /* + size, for tests */,
     TAB0 = 2000, TABX0 = 6000, TABEND = 10000,
 };
@@ -455,6 +455,7 @@ static vector<Pt> g_poly;                // points placed so far, for the curve 
 static bool g_polyOpen = false;
 static int g_hover = 0, g_press = 0;
 static bool g_space = false;
+static bool g_ribbon = true;             // the tools are showing, not just a strip to bring them back
 static int g_capHot = 0, g_capPress = 0;       // minimize, maximize, close
 
 static int* toolSize() {
@@ -1476,8 +1477,8 @@ static void saveSettings() {
     GetWindowPlacement(g_wnd, &wp);
     RECT r = wp.rcNormalPosition;
     char b[2048];
-    int n = sprintf_s(b, "window %ld %ld %ld %ld %d\ntool %d %d %d\ncolors %u %u\nsizes %d %d %d %d %d\n", r.left, r.top, r.right, r.bottom,
-        wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED) ? 1 : 0, g_tool, g_shape, g_slot, g_color[0], g_color[1], g_sizeBrush, g_sizeEraser, g_sizeShape, g_sizeText, g_sizePencil);
+    int n = sprintf_s(b, "window %ld %ld %ld %ld %d\ntool %d %d %d\ncolors %u %u\nsizes %d %d %d %d %d\nribbon %d\n", r.left, r.top, r.right, r.bottom,
+        wp.showCmd == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED) ? 1 : 0, g_tool, g_shape, g_slot, g_color[0], g_color[1], g_sizeBrush, g_sizeEraser, g_sizeShape, g_sizeText, g_sizePencil, g_ribbon);
     for (auto c : g_custom) n += sprintf_s(b + n, sizeof b - n, "custom %lu\n", c);
     HANDLE f = CreateFileW((g_home + L"\\settings.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     DWORD put;
@@ -1499,7 +1500,8 @@ static void loadSettings() {
         else if (sscanf_s(l, "colors %u %u", &u, &v) == 2) { g_color[0] = u | 0xFF000000; g_color[1] = v | 0xFF000000; }
         else if (sscanf_s(l, "sizes %d %d %d %d %d", &a, &c, &d, &e, &f) >= 4) {
             g_sizeBrush = std::clamp(a, 1, 300); g_sizeEraser = std::clamp(c, 1, 300); g_sizeShape = std::clamp(d, 1, 300); g_sizeText = std::clamp(e, 8, 300); g_sizePencil = std::clamp(f, 1, 300);
-        } else if (sscanf_s(l, "custom %lu", &cr) == 1 && g_custom.size() < 10) g_custom.push_back(cr & 0xFFFFFF);
+        } else if (sscanf_s(l, "ribbon %d", &a) == 1) g_ribbon = a != 0;
+        else if (sscanf_s(l, "custom %lu", &cr) == 1 && g_custom.size() < 10) g_custom.push_back(cr & 0xFFFFFF);
     }
 }
 
@@ -1520,7 +1522,8 @@ static RECT closeRect(int i) { RECT r = tabRect(i); int m = (r.top + r.bottom) /
 static void layout() {
     RECT rc;
     GetClientRect(g_wnd, &rc);
-    g_view = { 0, S(TOP + 104), rc.right, std::max<LONG>(S(TOP + 104), rc.bottom - S(32)) };
+    int below = S(TOP + (g_ribbon ? 104 : 24));
+    g_view = { 0, below, rc.right, std::max<LONG>(below, rc.bottom - S(32)) };
     g_tabsLeft = S(44);                  // after the icon
     g_tabsRight = rc.right - S(46 * 3 + 44 + 20);
     int n = std::max(1, (int)g_docs.size()), room = std::max(1, g_tabsRight - g_tabsLeft);
@@ -1534,19 +1537,26 @@ static void layout() {
     int nx = g_tabsLeft + std::min(g_tabW * n, room) + S(6);
     g_newTab = { nx, S(8), nx + S(32), S(36) };
     g_buttons.clear();
-    g_lines = { S(68), S(142), S(278), S(396), S(634) };
     auto add = [&](int x, int y, int w, int h, int id) { g_buttons.push_back({ { S(x), S(TOP + y), S(x + w), S(TOP + y + h) }, id }); };
-    add(12, 8, 46, 42, T_SELECT);
-    add(12, 54, 46, 42, C_CROP);
-    add(78, 10, 36, 38, C_ROTATE); add(114, 10, 18, 38, B_ROTATEMENU);
-    add(78, 56, 36, 38, C_FLIPH);  add(114, 56, 18, 38, B_FLIPMENU);
-    const int tools[] = { T_PENCIL, T_FILL, T_TEXT, T_ERASER, T_PICK, T_BRUSH };
-    for (int i = 0; i < 6; i++) add(152 + i % 3 * 40, 10 + i / 3 * 46, 38, 38, tools[i]);
-    for (int i = 0; i < SHAPES; i++) add(411 + i % 8 * 26, 12 + i / 8 * 27, 26, 26, SHAPE0 + i);
-    add(646, 10, 38, 38, B_COLOR1);
-    add(649, 52, 32, 32, B_COLOR2);
-    for (int i = 0; i < 30; i++) add(692 + i % 10 * 24, 6 + i / 10 * 24, 24, 24, PALETTE0 + i);
-    add(938, 24, 36, 36, B_WHEEL);
+    g_lines.clear();
+    g_sizeBar = {};
+    if (g_ribbon) {
+        g_lines = { S(68), S(142), S(278), S(396), S(634) };
+        add(12, 8, 46, 42, T_SELECT);
+        add(12, 54, 46, 42, C_CROP);
+        add(78, 10, 36, 38, C_ROTATE); add(114, 10, 18, 38, B_ROTATEMENU);
+        add(78, 56, 36, 38, C_FLIPH);  add(114, 56, 18, 38, B_FLIPMENU);
+        const int tools[] = { T_PENCIL, T_FILL, T_TEXT, T_ERASER, T_PICK, T_BRUSH };
+        for (int i = 0; i < 6; i++) add(152 + i % 3 * 40, 10 + i / 3 * 46, 38, 38, tools[i]);
+        for (int i = 0; i < SHAPES; i++) add(411 + i % 8 * 26, 12 + i / 8 * 27, 26, 26, SHAPE0 + i);
+        add(646, 10, 38, 38, B_COLOR1);
+        add(649, 52, 32, 32, B_COLOR2);
+        for (int i = 0; i < 30; i++) add(692 + i % 10 * 24, 6 + i / 10 * 24, 24, 24, PALETTE0 + i);
+        add(938, 24, 36, 36, B_WHEEL);
+        g_sizeBar = { S(283), S(TOP + 10), S(392), S(TOP + 94) };
+        g_buttons.push_back({ g_sizeBar, B_SIZEBAR });
+    }
+    g_buttons.push_back({ { rc.right - S(34), below - S(23), rc.right - S(6), below - S(3) }, B_RIBBON });
     int y = rc.bottom - S(32), x = rc.right;
     auto low = [&](int right, int w, int id) { RECT r{ x - S(right), y + S(3), x - S(right - w), rc.bottom - S(3) }; g_buttons.push_back({ r, id }); return r; };
     low(38, 30, C_ZOOMIN);
@@ -1554,8 +1564,6 @@ static void layout() {
     low(202, 30, C_ZOOMOUT);
     low(282, 74, B_ZOOMMENU);
     low(320, 32, C_FIT);
-    g_sizeBar = { S(283), S(TOP + 10), S(392), S(TOP + 94) };
-    g_buttons.push_back({ g_sizeBar, B_SIZEBAR });
     placeRecent();
 }
 
@@ -1621,6 +1629,7 @@ static void drawIcon(Gdiplus::Graphics& g, int id, const RECT& r, bool dim) {
     case C_CROP: glyph(L"\xE7A8", 19); break;
     case C_ROTATE: glyph(L"\xE7AD", 17); break;
     case B_ROTATEMENU: case B_FLIPMENU: glyph(L"\xE70D", 8); break;
+    case B_RIBBON: glyph(g_ribbon ? L"\xE70E" : L"\xE70D", 10); break;
     case C_FLIPH: {
         PointF a[] = { P(-2, -8), P(-2, 8), P(-10, 8) }, b[] = { P(2, -8), P(2, 8), P(10, 8) };
         g.FillPolygon(&blue, a, 3);
@@ -1853,7 +1862,7 @@ static void paintBars(HDC dc) {
     Graphics g(dc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintAntiAlias);
-    roundRect(g, { S(406), S(TOP + 8), S(624), S(TOP + 97) }, 5 * k, 0, 0xFF505050);
+    if (g_ribbon) roundRect(g, { S(406), S(TOP + 8), S(624), S(TOP + 97) }, 5 * k, 0, 0xFF505050);
     bool sel = !IsRectEmpty(&g_sel);
     for (auto& b : g_buttons) {
         bool on = b.id == g_tool && g_tool != T_SHAPE, hot = b.id == g_hover;
@@ -1929,7 +1938,7 @@ static void paintBars(HDC dc) {
         }
     }
     g.Flush();
-    label(dc, L"Colors", { S(692), S(TOP + 80), S(932), S(TOP + 100) }, RGB(200, 200, 200), DT_CENTER);
+    if (g_ribbon) label(dc, L"Colors", { S(692), S(TOP + 80), S(932), S(TOP + 100) }, RGB(200, 200, 200), DT_CENTER);
 
     if (g_veiled) return;
     // status bar
@@ -2531,6 +2540,15 @@ static void run(int id) {
     case C_REDO: undo(true); break;
     case C_NEW: newTab(); break;
     case B_NEWTAB: openRecent(); break;
+    case B_RIBBON: {                     // the drawing stays where it is on the screen
+        int was = g_view.top;
+        g_ribbon = !g_ribbon;
+        layout();
+        g_oy += (g_view.top - was) / g_zoom;
+        InvalidateRect(g_wnd, nullptr, FALSE);
+        saveSettings();
+        break;
+    }
     case C_CLOSETAB: closeTab(g_active); break;
     case C_NEXTTAB: activate((g_active + 1) % (int)g_docs.size()); break;
     case C_PREVTAB: activate((g_active - 1 + (int)g_docs.size()) % (int)g_docs.size()); break;

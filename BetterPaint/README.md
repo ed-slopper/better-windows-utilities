@@ -31,6 +31,7 @@ Paint with an endless dark canvas and only the tools worth having.
 | Triangle slider, or `[` and `]` | Size of the pen, pencil, eraser, text and shape lines |
 | Right-click a tab | Open the folder its file is in |
 | Right-click the empty tab bar | Change the default folder |
+| **^** at the bottom right of the tools | Hide the tools; **v** brings them back |
 | Middle-click a tab, or `Ctrl+W` | Close it |
 | `Shift` while drawing a shape | Squares, circles and straight lines |
 | `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Delete`, `Ctrl+A` | The usual, for the selection |
