@@ -2,3 +2,4 @@
 *.obj
 obj/
 bettersnip-key.txt
+__pycache__/
